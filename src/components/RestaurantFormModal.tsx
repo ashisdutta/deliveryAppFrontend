@@ -1,6 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import axios from "axios";
 import * as ImagePicker from "expo-image-picker";
+import * as Location from "expo-location";
 import * as SecureStore from "expo-secure-store";
 import React, { useState } from "react";
 import {
@@ -17,11 +18,12 @@ import {
   View,
 } from "react-native";
 import PrimaryButton from "./PrimaryButton";
+import { getLocationWithTimeout } from "../utils/locationHelper";
 
 interface RestaurantFormModalProps {
   visible: boolean;
   onClose: () => void;
-  onSave: (data: any) => void;
+  onSave: (data: any) => Promise<boolean> | void;
 }
 
 export default function RestaurantFormModal({
@@ -42,6 +44,8 @@ export default function RestaurantFormModal({
   });
 
   const [isUploading, setIsUploading] = useState(false);
+  const [isLocating, setIsLocating] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const API_URL = process.env.EXPO_PUBLIC_API_URL;
 
   const handlePickImage = async () => {
@@ -87,11 +91,15 @@ export default function RestaurantFormModal({
       });
       const { signature, expire, token: imageKitToken } = authResponse.data;
 
+      const filename = uri.split("/").pop() || `restaurant-banner-${Date.now()}.jpg`;
+      const match = /\.(\w+)$/.exec(filename);
+      const fileType = match ? `image/${match[1]}` : "image/jpeg";
+
       const fileData = new FormData();
       fileData.append("file", {
         uri: Platform.OS === "ios" ? uri.replace("file://", "") : uri,
-        name: `restaurant-banner-${Date.now()}.jpg`,
-        type: "image/jpeg",
+        name: filename,
+        type: fileType,
       } as any);
       fileData.append(
         "publicKey",
@@ -101,17 +109,22 @@ export default function RestaurantFormModal({
       fileData.append("expire", expire.toString());
       fileData.append("token", imageKitToken);
       fileData.append("folder", "/restaurant_banners");
-      fileData.append("fileName", "filename");
+      fileData.append("fileName", filename);
 
-      const uploadResponse = await axios.post(
+      const uploadResponse = await fetch(
         "https://upload.imagekit.io/api/v1/files/upload",
-        fileData,
         {
-          headers: { "Content-Type": "multipart/form-data" },
+          method: "POST",
+          body: fileData,
         }
       );
 
-      setFormData((prev) => ({ ...prev, imageUrl: uploadResponse.data.url }));
+      const uploadData = await uploadResponse.json();
+      if (!uploadResponse.ok) {
+        throw new Error(uploadData?.message || "Upload failed");
+      }
+
+      setFormData((prev) => ({ ...prev, imageUrl: uploadData.url }));
     } catch (error) {
       console.error("Banner Upload Error:", error);
       Alert.alert("Upload Failed", "Could not upload store banner.");
@@ -120,31 +133,131 @@ export default function RestaurantFormModal({
     }
   };
 
-  const handleSave = () => {
+  const handleUseCurrentLocation = async () => {
+    try {
+      setIsLocating(true);
+      const { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== "granted") {
+        Alert.alert(
+          "Permission Denied",
+          "Allow location access or enter full address details so we can geocode them."
+        );
+        return;
+      }
+      const pos = await getLocationWithTimeout(4000);
+      if (!pos) {
+        Alert.alert(
+          "Location Unavailable",
+          "Could not get a GPS fix right now. Please enter the full address and save to geocode it."
+        );
+        return;
+      }
+      const lat = pos.coords.latitude;
+      const lng = pos.coords.longitude;
+      const places = await Location.reverseGeocodeAsync({
+        latitude: lat,
+        longitude: lng,
+      });
+      const place = places[0];
+      setFormData((prev) => ({
+        ...prev,
+        street:
+          prev.street ||
+          [place?.name, place?.street].filter(Boolean).join(", "),
+        city: prev.city || place?.city || place?.subregion || "",
+        state: prev.state || place?.region || "",
+        zipCode: prev.zipCode || place?.postalCode || "",
+        latitude: lat,
+        longitude: lng,
+      }));
+    } catch (err) {
+      console.error("Restaurant GPS Error:", err);
+      Alert.alert("Location Error", "Could not fetch current GPS location.");
+    } finally {
+      setIsLocating(false);
+    }
+  };
+
+  const handleSave = async () => {
     if (
-      !formData.name ||
-      !formData.street ||
-      !formData.city ||
-      !formData.zipCode
+      !formData.name.trim() ||
+      !formData.street.trim() ||
+      !formData.city.trim() ||
+      !formData.state.trim() ||
+      !formData.zipCode.trim()
     ) {
       Alert.alert(
         "Error",
-        "Please fill in the store name and full address details."
+        "Please fill in the store name and full address details (including state)."
       );
       return;
     }
-    onSave(formData);
-    setFormData({
-      name: "",
-      description: "",
-      street: "",
-      city: "",
-      state: "",
-      zipCode: "",
-      latitude: 0,
-      longitude: 0,
-      imageUrl: "",
-    });
+
+    let finalLat = formData.latitude;
+    let finalLng = formData.longitude;
+
+    if (finalLat === 0 && finalLng === 0) {
+      try {
+        setIsLocating(true);
+        const queries = [
+          `${formData.street.trim()}, ${formData.city.trim()}, ${formData.state.trim()}, ${formData.zipCode.trim()}, India`,
+          `${formData.city.trim()}, ${formData.state.trim()}, ${formData.zipCode.trim()}, India`,
+          `${formData.city.trim()}, ${formData.state.trim()}, India`,
+        ];
+
+        for (const q of queries) {
+          const results = await Location.geocodeAsync(q);
+          if (results.length > 0) {
+            finalLat = results[0].latitude;
+            finalLng = results[0].longitude;
+            break;
+          }
+        }
+      } catch (err) {
+        console.error("Restaurant geocoding error:", err);
+      } finally {
+        setIsLocating(false);
+      }
+    }
+
+    if (finalLat === 0 && finalLng === 0) {
+      Alert.alert(
+        "Location Required",
+        "Could not determine geographic coordinates for this restaurant address. Please tap 'Use Current GPS Location' or check your address spelling."
+      );
+      return;
+    }
+
+    if (isSaving) return;
+    try {
+      setIsSaving(true);
+      const result = await onSave({
+        ...formData,
+        name: formData.name.trim(),
+        street: formData.street.trim(),
+        city: formData.city.trim(),
+        state: formData.state.trim(),
+        zipCode: formData.zipCode.trim(),
+        latitude: finalLat,
+        longitude: finalLng,
+      });
+
+      if (result !== false) {
+        setFormData({
+          name: "",
+          description: "",
+          street: "",
+          city: "",
+          state: "",
+          zipCode: "",
+          latitude: 0,
+          longitude: 0,
+          imageUrl: "",
+        });
+      }
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (
@@ -236,16 +349,30 @@ export default function RestaurantFormModal({
                 placeholder="Tell customers about your kitchen..."
               />
             </View>
-            <Text className="text-xs font-bold text-primary uppercase tracking-widest mb-4">
-              Location Details
-            </Text>
+            <View className="flex-row items-center justify-between mb-4">
+              <Text className="text-xs font-bold text-primary uppercase tracking-widest">
+                Location Details
+              </Text>
+              <TouchableOpacity
+                onPress={handleUseCurrentLocation}
+                disabled={isLocating}
+                className="flex-row items-center gap-1.5 bg-primary/10 px-3 py-1.5 rounded-full"
+              >
+                <Ionicons name="locate" size={14} color="#FF863B" />
+                <Text className="text-xs font-bold text-primary">
+                  {isLocating ? "Locating..." : "Use Current GPS"}
+                </Text>
+              </TouchableOpacity>
+            </View>
             <View className="mb-4">
               <Text className="text-sm font-bold text-text-muted mb-2">
                 Street Address *
               </Text>
               <TextInput
                 value={formData.street}
-                onChangeText={(t) => setFormData({ ...formData, street: t })}
+                onChangeText={(t) =>
+                  setFormData({ ...formData, street: t, latitude: 0, longitude: 0 })
+                }
                 className="bg-gray-50 rounded-2xl p-4 border border-gray-100 text-base"
                 placeholder="123 Food Street"
               />
@@ -257,18 +384,22 @@ export default function RestaurantFormModal({
                 </Text>
                 <TextInput
                   value={formData.city}
-                  onChangeText={(t) => setFormData({ ...formData, city: t })}
+                  onChangeText={(t) =>
+                    setFormData({ ...formData, city: t, latitude: 0, longitude: 0 })
+                  }
                   className="bg-gray-50 rounded-2xl p-4 border border-gray-100 text-base"
                   placeholder="Mumbai"
                 />
               </View>
               <View className="flex-1">
                 <Text className="text-sm font-bold text-text-muted mb-2">
-                  State
+                  State *
                 </Text>
                 <TextInput
                   value={formData.state}
-                  onChangeText={(t) => setFormData({ ...formData, state: t })}
+                  onChangeText={(t) =>
+                    setFormData({ ...formData, state: t, latitude: 0, longitude: 0 })
+                  }
                   className="bg-gray-50 rounded-2xl p-4 border border-gray-100 text-base"
                   placeholder="MH"
                 />
@@ -280,7 +411,9 @@ export default function RestaurantFormModal({
               </Text>
               <TextInput
                 value={formData.zipCode}
-                onChangeText={(t) => setFormData({ ...formData, zipCode: t })}
+                onChangeText={(t) =>
+                  setFormData({ ...formData, zipCode: t, latitude: 0, longitude: 0 })
+                }
                 keyboardType="numeric"
                 className="bg-gray-50 rounded-2xl p-4 border border-gray-100 text-base"
                 placeholder="400001"
@@ -289,9 +422,15 @@ export default function RestaurantFormModal({
           </ScrollView>
           <View className="px-6 pt-4 border-t border-gray-100">
             <PrimaryButton
-              title="Create Restaurant"
+              title={
+                isLocating
+                  ? "Resolving location..."
+                  : isSaving
+                  ? "Creating..."
+                  : "Create Restaurant"
+              }
               onPress={handleSave}
-              disabled={isUploading}
+              disabled={isUploading || isLocating || isSaving}
             />
           </View>
         </View>

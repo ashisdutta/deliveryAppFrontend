@@ -1,7 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import axios from "axios";
 import * as Location from "expo-location";
-import { useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import React, { useEffect, useState } from "react";
 import {
@@ -11,54 +11,71 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 import BackButton from "../../src/components/BackButton";
 import FormInput from "../../src/components/FormInput";
 import PrimaryButton from "../../src/components/PrimaryButton";
+import { getLocationWithTimeout } from "../../src/utils/locationHelper";
 
 const baseUrl = process.env.EXPO_PUBLIC_API_URL;
 
 export default function AddAddressScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{
+    selectable?: string;
+    editId?: string;
+    street?: string;
+    city?: string;
+    state?: string;
+    zipCode?: string;
+    label?: string;
+  }>();
 
-  // Form input management hooks
-  const [street, setStreet] = useState("");
-  const [zipCode, setZipCode] = useState("");
+  const isEditing = Boolean(params.editId);
+
+  const [street, setStreet] = useState(params.street || "");
+  const [zipCode, setZipCode] = useState(params.zipCode || "");
   const [apartment, setApartment] = useState("");
-  const [label, setLabel] = useState("home");
-  const [city, setCity] = useState("");
-  const [state, setState] = useState("");
+  const [label, setLabel] = useState(
+    params.label ? params.label.toLowerCase() : "home"
+  );
+  const [city, setCity] = useState(params.city || "");
+  const [state, setState] = useState(params.state || "");
 
-  // Track original GPS text to know if the user changed the location manually
-  const [originalGpsText, setOriginalGpsText] = useState("");
+  const [originalGpsKey, setOriginalGpsKey] = useState("");
 
-  // State hooks to store physical coordinates
   const [latitude, setLatitude] = useState<number | null>(null);
   const [longitude, setLongitude] = useState<number | null>(null);
   const [fetchingLocation, setFetchingLocation] = useState(false);
 
-  // Submission and error boundaries
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Automatically query device position on screen mount and reverse-geocode address
   useEffect(() => {
+    if (isEditing) return;
+
     const getDeviceLocation = async () => {
       try {
         setFetchingLocation(true);
         setError(null);
-        
+
         const { status } = await Location.requestForegroundPermissionsAsync();
 
         if (status !== "granted") {
-          setLatitude(26.52);
-          setLongitude(93.96);
-          setError("Location permission denied. Please enter the address manually below.");
+          setError(
+            "Location permission denied. Please enter the address manually below."
+          );
           return;
         }
 
-        const currentPosition = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        });
+        const currentPosition = await getLocationWithTimeout(4000);
+
+        if (!currentPosition) {
+          setError(
+            "Could not retrieve GPS location automatically. Please enter your address below."
+          );
+          return;
+        }
 
         const lat = currentPosition.coords.latitude;
         const lng = currentPosition.coords.longitude;
@@ -73,20 +90,27 @@ export default function AddAddressScreen() {
 
         if (geocodeResults.length > 0) {
           const place = geocodeResults[0];
-          const calculatedCity = place.city || place.subregion || place.district || "";
+          const calculatedStreet = [place.name, place.street]
+            .filter(Boolean)
+            .join(", ");
+          const calculatedCity =
+            place.city || place.subregion || place.district || "";
           const calculatedState = place.region || "";
-          
+          const calculatedZip = place.postalCode || "";
+
+          if (calculatedStreet) setStreet(calculatedStreet);
           setCity(calculatedCity);
           setState(calculatedState);
-          if (place.postalCode) {
-            setZipCode(place.postalCode);
-          }
+          if (calculatedZip) setZipCode(calculatedZip);
 
-          // Lock a reference string of the GPS text setup
-          setOriginalGpsText(`${calculatedCity}, ${calculatedState}`.toLowerCase().trim());
+          setOriginalGpsKey(
+            `${calculatedStreet}|${calculatedCity}|${calculatedState}|${calculatedZip}`
+              .toLowerCase()
+              .trim()
+          );
         }
       } catch (err) {
-        console.error("Error reading device coordinates or geocoding:", err);
+        console.warn("Location auto-fetch unavailable:", err);
         setError("Could not retrieve GPS location automatically.");
       } finally {
         setFetchingLocation(false);
@@ -94,7 +118,39 @@ export default function AddAddressScreen() {
     };
 
     getDeviceLocation();
-  }, []);
+  }, [isEditing]);
+
+  const resolveCoordinates = async (): Promise<{ lat: number; lng: number }> => {
+    const currentFormKey = `${street.trim()}|${city.trim()}|${state.trim()}|${zipCode.trim()}`
+      .toLowerCase()
+      .trim();
+
+    if (
+      latitude !== null &&
+      longitude !== null &&
+      originalGpsKey.length > 0 &&
+      currentFormKey === originalGpsKey
+    ) {
+      return { lat: latitude, lng: longitude };
+    }
+
+    const queries = [
+      `${street.trim()}, ${city.trim()}, ${state.trim()}, ${zipCode.trim()}, India`,
+      `${city.trim()}, ${state.trim()}, ${zipCode.trim()}, India`,
+      `${city.trim()}, ${state.trim()}, India`,
+    ];
+
+    for (const q of queries) {
+      const results = await Location.geocodeAsync(q);
+      if (results.length > 0) {
+        return { lat: results[0].latitude, lng: results[0].longitude };
+      }
+    }
+
+    throw new Error(
+      "Could not pinpoint the geographic coordinates for this address. Please double-check your city, state, and zip code."
+    );
+  };
 
   const handleSaveLocation = async () => {
     if (!street.trim() || !city.trim() || !state.trim() || !zipCode.trim()) {
@@ -115,34 +171,7 @@ export default function AddAddressScreen() {
         throw new Error("Authentication token not found. Please log in again.");
       }
 
-      let finalLatitude = latitude;
-      let finalLongitude = longitude;
-
-      const currentFormText = `${city.trim()}, ${state.trim()}`.toLowerCase().trim();
-
-      // 🚀 FIXED: If user edited the address text manually to order for their sister,
-      // bypass the phone's hardware GPS and find the real coordinates of the typed town!
-      if (currentFormText !== originalGpsText || !finalLatitude || !finalLongitude) {
-        const lookupString = `${street.trim()}, ${city.trim()}, ${state.trim()}, ${zipCode.trim()}, India`;
-        
-        const forwardGeocodeResults = await Location.geocodeAsync(lookupString);
-        
-        if (forwardGeocodeResults.length > 0) {
-          finalLatitude = forwardGeocodeResults[0].latitude;
-          finalLongitude = forwardGeocodeResults[0].longitude;
-        } else {
-          // Try a broader search with just city, state, and zip code if street address lookup fails
-          const broaderLookupString = `${city.trim()}, ${state.trim()}, ${zipCode.trim()}, India`;
-          const broaderResults = await Location.geocodeAsync(broaderLookupString);
-          
-          if (broaderResults.length > 0) {
-            finalLatitude = broaderResults[0].latitude;
-            finalLongitude = broaderResults[0].longitude;
-          } else {
-            throw new Error("Could not pinpoint the geographic coordinates for this address. Please double-check your spelling.");
-          }
-        }
-      }
+      const coords = await resolveCoordinates();
 
       const formattedStreet = apartment.trim()
         ? `Apt ${apartment.trim()}, ${street.trim()}`
@@ -150,21 +179,35 @@ export default function AddAddressScreen() {
 
       const payload = {
         street: formattedStreet,
-        city: city.trim(),         
+        city: city.trim(),
         state: state.trim(),
         zipCode: zipCode.trim(),
         country: "India",
-        label: label.charAt(0).toUpperCase() + label.slice(1), 
-        latitude: finalLatitude,  
-        longitude: finalLongitude 
+        label: label.charAt(0).toUpperCase() + label.slice(1),
+        latitude: coords.lat,
+        longitude: coords.lng,
+        ...(!isEditing ? { isDefault: true } : {}),
       };
 
-      const response = await axios.post(`${baseUrl}/user/address`, payload, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const response = isEditing
+        ? await axios.patch(
+            `${baseUrl}/user/address/${params.editId}`,
+            payload,
+            { headers: { Authorization: `Bearer ${token}` } }
+          )
+        : await axios.post(`${baseUrl}/user/address`, payload, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
 
-      if (response.status === 201 || response.data) {
-        router.replace("/(customer)/addresses");
+      if (response.status === 200 || response.status === 201 || response.data) {
+        if (router.canGoBack()) {
+          router.back();
+        } else {
+          router.replace({
+            pathname: "/(customer)/addresses",
+            params: params.selectable ? { selectable: params.selectable } : {},
+          });
+        }
       }
     } catch (err: any) {
       console.error("Add Address Submission Crash:", err);
@@ -179,8 +222,8 @@ export default function AddAddressScreen() {
   };
 
   return (
-    <View className="flex-1 bg-bg">
-      <View className="px-6 pt-6">
+    <SafeAreaView style={{ flex: 1 }} className="flex-1 bg-bg" edges={["top"]}>
+      <View className="px-6 pt-4">
         <BackButton />
       </View>
 
@@ -189,9 +232,13 @@ export default function AddAddressScreen() {
         showsVerticalScrollIndicator={false}
         contentContainerStyle={{ paddingBottom: 40 }}
       >
-        <Text className="text-3xl font-bold text-text">Save Location</Text>
+        <Text className="text-3xl font-bold text-text">
+          {isEditing ? "Edit Location" : "Save Location"}
+        </Text>
         <Text className="mt-2 text-sm text-text-muted leading-6">
-          Add your address details below.
+          {isEditing
+            ? "Update your delivery address details below."
+            : "Add your address details below."}
         </Text>
 
         {error && (
@@ -212,7 +259,6 @@ export default function AddAddressScreen() {
           </View>
         )}
 
-        {/* Address Section */}
         <Text className="mt-8 text-lg font-semibold text-text">Address</Text>
         <FormInput
           label="Street Address"
@@ -260,7 +306,6 @@ export default function AddAddressScreen() {
           editable={!submitting}
         />
 
-        {/* Label Selection */}
         <Text className="mt-8 text-lg font-semibold text-text">Label as</Text>
         <View className="flex-row items-center gap-3 mt-4 mb-4">
           {[
@@ -294,13 +339,13 @@ export default function AddAddressScreen() {
             <ActivityIndicator size="large" color="#FF863B" />
           ) : (
             <PrimaryButton
-              title="Save location"
+              title={isEditing ? "Update location" : "Save location"}
               disabled={fetchingLocation}
               onPress={handleSaveLocation}
             />
           )}
         </View>
       </ScrollView>
-    </View>
+    </SafeAreaView>
   );
 }

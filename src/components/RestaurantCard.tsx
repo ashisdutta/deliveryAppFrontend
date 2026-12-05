@@ -1,44 +1,53 @@
 import { Ionicons } from "@expo/vector-icons";
-import React from "react";
-import { Image, Text, TouchableOpacity, View } from "react-native";
+import { Image } from "expo-image";
+import React, { memo, useState } from "react";
+import { Text, TouchableOpacity, View } from "react-native";
 
 export interface Restaurant {
   id: string;
   name: string;
   rating: number;
   eta: string;
-  imageUrl: string; // Made required as it now comes directly from the database
-  badge: string;    // Will map to your stored "Brunch fave" badge string
-  offer?: string;
-  description?: string;
+  imageUrl: string;
+  badge: string;
+  offer?: string | null;
+  description?: string | null;
+  distanceKm?: number | null;
 }
 
-export default function RestaurantCard({
+function RestaurantCard({
   restaurant,
   onPress,
 }: {
   restaurant: Restaurant;
-  onPress: () => void;
+  onPress: (restaurant: Restaurant) => void;
 }) {
-  // Use the image URL text directly from your ImageKit database record
-  const coverSource = restaurant.imageUrl ? { uri: restaurant.imageUrl } : undefined;
-  const distanceText = "1 km";
-  const ratingMeta = restaurant.badge ? `By ${restaurant.badge}` : "By 5.4K+";
+  const [imgError, setImgError] = useState(false);
+  const coverSource =
+    !imgError && restaurant.imageUrl ? { uri: restaurant.imageUrl } : undefined;
+  const distanceText =
+    restaurant.distanceKm != null ? `${restaurant.distanceKm} km` : null;
+  const ratingMeta = restaurant.badge ? `By ${restaurant.badge}` : "";
 
   return (
     <TouchableOpacity
-      onPress={onPress}
+      onPress={() => onPress(restaurant)}
       activeOpacity={0.9}
-      className="mb-4 rounded-[28px] overflow-hidden bg-white border border-gray-100 shadow-sm"
+      className="mb-4 rounded-[28px] overflow-hidden bg-white border border-gray-100"
     >
       {coverSource ? (
         <Image
           source={coverSource}
-          className="w-full h-[200px]"
-          resizeMode="cover"
+          onError={() => setImgError(true)}
+          style={{ width: "100%", height: 200, backgroundColor: "#F3F4F6" }}
+          contentFit="cover"
+          cachePolicy="memory-disk"
+          transition={120}
         />
       ) : (
-        <View className="w-full h-[200px] bg-gray-200" />
+        <View className="w-full h-[200px] bg-gray-200 items-center justify-center">
+          <Ionicons name="restaurant-outline" size={40} color="#9CA3AF" />
+        </View>
       )}
 
       <View className="px-4 pt-2.5 pb-3">
@@ -53,24 +62,40 @@ export default function RestaurantCard({
                 {restaurant.rating.toFixed(1)}
               </Text>
             </View>
-            <Text className="text-text-muted text-[11px] mt-0.5 leading-tight">{ratingMeta}</Text>
+            {!!ratingMeta && (
+              <Text className="text-text-muted text-[11px] mt-0.5 leading-tight">
+                {ratingMeta}
+              </Text>
+            )}
           </View>
         </View>
 
         <View className="flex-row items-center mt-1">
           <Ionicons name="cloudy-outline" size={13} color="#6B7280" />
-          <Text className="text-text-muted text-sm ml-1.5 leading-5">{restaurant.eta}</Text>
-          <Text className="text-gray-300 text-sm mx-1.5">|</Text>
-          <Text className="text-text-muted text-sm leading-5">{distanceText}</Text>
+          <Text className="text-text-muted text-sm ml-1.5 leading-5">
+            {restaurant.eta}
+          </Text>
+          {distanceText && (
+            <>
+              <Text className="text-gray-300 text-sm mx-1.5">|</Text>
+              <Text className="text-text-muted text-sm leading-5">
+                {distanceText}
+              </Text>
+            </>
+          )}
         </View>
 
-        <View className="flex-row items-center mt-1">
-          <Ionicons name="pricetag" size={12} color="#2563EB" />
-          <Text className="text-blue-600 text-sm ml-1.5 font-semibold leading-5 shrink">
-            {restaurant.offer ?? "50% OFF on select items"}
-          </Text>
-        </View>
+        {!!restaurant.offer && (
+          <View className="flex-row items-center mt-1">
+            <Ionicons name="pricetag" size={12} color="#2563EB" />
+            <Text className="text-blue-600 text-sm ml-1.5 font-semibold leading-5 shrink">
+              {restaurant.offer}
+            </Text>
+          </View>
+        )}
       </View>
     </TouchableOpacity>
   );
 }
+
+export default memo(RestaurantCard);

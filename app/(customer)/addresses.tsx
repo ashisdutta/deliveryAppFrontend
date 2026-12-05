@@ -1,8 +1,8 @@
 import { Ionicons } from "@expo/vector-icons";
 import axios from "axios";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import * as SecureStore from "expo-secure-store";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -24,7 +24,7 @@ interface UserAddress {
   country: string;
   label: string | null | undefined;
   userId: string | null;
-  isDefault: boolean; // 👈 ADDED NEW DB FIELD
+  isDefault: boolean;
 }
 
 const baseUrl = process.env.EXPO_PUBLIC_API_URL;
@@ -37,18 +37,25 @@ export default function AddressesScreen() {
   const [addresses, setAddresses] = useState<UserAddress[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-
-  // 👈 NEW: Track which address is currently communicating with the DB
+  const [requiresLogin, setRequiresLogin] = useState<boolean>(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const hasAddressesRef = useRef(false);
+  hasAddressesRef.current = addresses.length > 0;
 
-  const fetchAddresses = async () => {
+  const fetchAddresses = useCallback(async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       setError(null);
+      setRequiresLogin(false);
 
       if (!baseUrl) throw new Error("EXPO_PUBLIC_API_URL is missing");
       const token = await SecureStore.getItemAsync("auth_token");
-      if (!token) throw new Error("No authentication token found.");
+      if (!token) {
+        setRequiresLogin(true);
+        setAddresses([]);
+        setError("Please log in to manage your saved delivery addresses.");
+        return;
+      }
 
       const response = await axios.get<UserAddress[]>(
         `${baseUrl}/user/addresses`,
@@ -64,17 +71,27 @@ export default function AddressesScreen() {
       }
     } catch (err: any) {
       console.error("Fetch Addresses Error:", err);
-      setError(
-        err.response?.data?.message || err.message || "Failed to load addresses"
-      );
+      if (err.response?.status === 401) {
+        await SecureStore.deleteItemAsync("auth_token");
+        setRequiresLogin(true);
+        setError("Your session has expired. Please log in again.");
+      } else {
+        setError(
+          err.response?.data?.message ||
+            err.message ||
+            "Failed to load addresses"
+        );
+      }
     } finally {
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    fetchAddresses();
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      fetchAddresses(hasAddressesRef.current);
+    }, [fetchAddresses])
+  );
 
   const handleDeleteAddress = async (id: string) => {
     Alert.alert(
@@ -94,7 +111,8 @@ export default function AddressesScreen() {
                 headers: { Authorization: `Bearer ${token}` },
               });
 
-              setAddresses((prev) => prev.filter((addr) => addr.id !== id));
+              // Refetch so any promoted default address is reflected accurately
+              await fetchAddresses();
             } catch (err: any) {
               console.error("Deletion Endpoint Error:", err);
               Alert.alert("Error", "Could not remove address profile entry.");
@@ -105,7 +123,6 @@ export default function AddressesScreen() {
     );
   };
 
-  // 👈 NEW: PATCH handler for updating the default address
   const handleSelectAddress = async (address: UserAddress) => {
     if (!isSelectable) return;
 
@@ -114,14 +131,12 @@ export default function AddressesScreen() {
     try {
       const token = await SecureStore.getItemAsync("auth_token");
 
-      // Update Database
       await axios.patch(
         `${baseUrl}/user/addresses/${address.id}/default`,
         {},
         { headers: { Authorization: `Bearer ${token}` } }
       );
 
-      // Optimistically update React State
       setAddresses((prev) =>
         prev.map((addr) => ({
           ...addr,
@@ -129,7 +144,6 @@ export default function AddressesScreen() {
         }))
       );
 
-      // Pop perfectly back to Menu (Menu's useEffect will now natively fetch this active DB address)
       router.back();
     } catch (err) {
       console.error("Failed to set active address:", err);
@@ -149,11 +163,9 @@ export default function AddressesScreen() {
   };
 
   return (
-    <SafeAreaView className="flex-1 bg-bg">
+    <SafeAreaView style={{ flex: 1 }} className="flex-1 bg-bg">
       <View className="px-6 pt-6">
-        <BackButton
-          onPress={() => (isSelectable ? router.back() : router.back())}
-        />
+        <BackButton />
       </View>
 
       {loading ? (
@@ -194,7 +206,6 @@ export default function AddressesScreen() {
                   onPress={() => handleSelectAddress(address)}
                   activeOpacity={isSelectable ? 0.7 : 1}
                   className={`rounded-4xl p-5 shadow-sm border mb-4 ${
-                    // 👈 Visually highlight the Active Default address
                     address.isDefault
                       ? "border-primary bg-primary/5"
                       : "border-gray-100 bg-white"
@@ -219,7 +230,6 @@ export default function AddressesScreen() {
                           <Text className="text-base font-bold text-text">
                             {address.label || "Saved Location"}
                           </Text>
-                          {/* 👈 Dynamic ACTIVE badge */}
                           {address.isDefault && (
                             <View className="bg-primary px-2 py-0.5 rounded-md">
                               <Text className="text-[10px] font-bold text-white uppercase">
@@ -229,7 +239,6 @@ export default function AddressesScreen() {
                           )}
                         </View>
 
-                        {/* 👈 Loading spinner for the exact card being updated */}
                         {isSelectable &&
                           (updatingId === address.id ? (
                             <ActivityIndicator size="small" color="#FF863B" />
@@ -254,7 +263,28 @@ export default function AddressesScreen() {
                     </View>
                   </View>
 
-                  <View className="mt-4 flex-row justify-end">
+                  <View className="mt-4 flex-row justify-end gap-3">
+                    <TouchableOpacity
+                      onPress={() =>
+                        router.push({
+                          pathname: "/(customer)/address-add",
+                          params: {
+                            editId: address.id,
+                            street: address.street,
+                            city: address.city,
+                            state: address.state,
+                            zipCode: address.zipCode,
+                            label: address.label || "Home",
+                            ...(isSelectable ? { selectable: "true" } : {}),
+                          },
+                        })
+                      }
+                      disabled={updatingId !== null}
+                      className="rounded-2xl bg-gray-100 px-5 py-3 flex-row items-center gap-2"
+                    >
+                      <Ionicons name="pencil" size={16} color="#3E444E" />
+                      <Text className="text-sm font-bold text-text">Edit</Text>
+                    </TouchableOpacity>
                     <TouchableOpacity
                       onPress={() => handleDeleteAddress(address.id)}
                       disabled={updatingId !== null}
@@ -272,10 +302,22 @@ export default function AddressesScreen() {
           )}
 
           <View className="mt-10 mb-8">
-            <PrimaryButton
-              title="Add new address"
-              onPress={() => router.push("/(customer)/address-add")}
-            />
+            {requiresLogin ? (
+              <PrimaryButton
+                title="Log in to continue"
+                onPress={() => router.replace("/(auth)/login")}
+              />
+            ) : (
+              <PrimaryButton
+                title="Add new address"
+                onPress={() =>
+                  router.push({
+                    pathname: "/(customer)/address-add",
+                    params: isSelectable ? { selectable: "true" } : {},
+                  })
+                }
+              />
+            )}
           </View>
         </ScrollView>
       )}

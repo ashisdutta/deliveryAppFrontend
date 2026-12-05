@@ -1,24 +1,19 @@
 import { Ionicons } from "@expo/vector-icons";
-import React, { type ComponentProps } from "react";
-import {
-  Image,
-  ImageSourcePropType,
-  Text,
-  TouchableOpacity,
-  View,
-} from "react-native";
+import { Image } from "expo-image";
+import React, { memo, type ComponentProps } from "react";
+import { ImageSourcePropType, Text, View } from "react-native";
+import { TouchableOpacity } from "react-native-gesture-handler";
 
 interface CategoryPillProps {
   title: string;
   imageSource?: ImageSourcePropType;
-  /** When set, renders this icon centered in the avatar ring (used for “All”). */
   iconName?: ComponentProps<typeof Ionicons>["name"];
   iconColor?: string;
   isActive: boolean;
   onPress: () => void;
 }
 
-export default function CategoryPill({
+function CategoryPill({
   title,
   imageSource,
   iconName,
@@ -27,17 +22,22 @@ export default function CategoryPill({
   onPress,
 }: CategoryPillProps) {
   return (
-    <TouchableOpacity onPress={onPress} activeOpacity={0.85} className="mr-5 items-center w-[76px]">
+    <TouchableOpacity
+      onPress={onPress}
+      activeOpacity={0.85}
+      style={{ marginRight: 20, alignItems: "center", width: 76 }}
+    >
       <View
-        className={`h-[68px] w-[68px] rounded-[22px] items-center justify-center overflow-hidden bg-white shadow-sm border-2 ${
+        className={`h-[68px] w-[68px] rounded-[22px] items-center justify-center overflow-hidden bg-white border-2 ${
           isActive ? "border-primary" : "border-gray-100"
         }`}
       >
         {imageSource ? (
           <Image
             source={imageSource}
-            className="w-[52px] h-[52px]"
-            resizeMode="contain"
+            style={{ width: 52, height: 52 }}
+            contentFit="contain"
+            cachePolicy="memory-disk"
           />
         ) : iconName ? (
           <View className="w-[52px] h-[52px] items-center justify-center rounded-2xl bg-orange-50">
@@ -60,3 +60,5 @@ export default function CategoryPill({
     </TouchableOpacity>
   );
 }
+
+export default memo(CategoryPill);

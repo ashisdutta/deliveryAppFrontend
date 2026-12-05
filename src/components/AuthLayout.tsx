@@ -12,18 +12,20 @@ interface AuthLayoutProps {
   title: string;
   subtitle: string | React.ReactNode;
   children: React.ReactNode;
+  onBack?: () => void;
 }
 
 export default function AuthLayout({
   title,
   subtitle,
   children,
+  onBack,
 }: AuthLayoutProps) {
   return (
     <View className="flex-1 bg-bg-dark">
       <SafeAreaView className="bg-primary px-6 pb-8">
         <View className="pt-4">
-          <BackButton />
+          <BackButton onPress={onBack} />
         </View>
         <View className="mt-14 mb-8">
           <Text className="text-4xl font-extrabold text-white mb-4">{title}</Text>

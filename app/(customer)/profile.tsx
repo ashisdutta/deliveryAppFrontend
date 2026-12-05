@@ -1,8 +1,8 @@
 import { Ionicons } from "@expo/vector-icons";
 import axios from "axios";
-import { useLocalSearchParams, useRouter } from "expo-router"; // 👈 Integrated useLocalSearchParams
+import { useFocusEffect, useRouter } from "expo-router";
 import * as SecureStore from "expo-secure-store";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import {
   ActivityIndicator,
   ScrollView,
@@ -16,6 +16,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import MenuItem from "../../src/components/MenuItem";
 import ProfileHeader from "../../src/components/ProfileHeader";
 import UserInfo from "../../src/components/UserInfo";
+import { useCart } from "../../src/contexts/CartContext";
 
 // Exact 1:1 structural typing match for your Prisma select query
 interface UserProfile {
@@ -29,107 +30,81 @@ const baseUrl = process.env.EXPO_PUBLIC_API_URL;
 
 export default function ProfileScreen() {
   const router = useRouter();
-
-  // 1. Hook into backward callback parameters from child screens
-  const backParams = useLocalSearchParams<{
-    updatedName?: string;
-    updatedPhone?: string;
-  }>();
+  const { clearCart } = useCart();
 
   // Component local state managers
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
-  // 2. Listener tracking incoming updates from Personal Info screen modal actions
-  useEffect(() => {
-    if (backParams.updatedName || backParams.updatedPhone) {
-      setUser((prev) => {
-        if (!prev) return null;
-        return {
-          ...prev,
-          name: backParams.updatedName ?? prev.name,
-          phone: backParams.updatedPhone ?? prev.phone,
-        };
-      });
-    }
-  }, [backParams.updatedName, backParams.updatedPhone]);
+  useFocusEffect(
+    useCallback(() => {
+      const fetchProfile = async () => {
+        try {
+          setLoading(true);
+          setError(null);
 
-  useEffect(() => {
-    const fetchProfile = async () => {
-      try {
-        setLoading(true);
-        setError(null);
+          if (!baseUrl) {
+            throw new Error(
+              "EXPO_PUBLIC_API_URL is missing from environment variables"
+            );
+          }
 
-        if (!baseUrl) {
-          throw new Error(
-            "EXPO_PUBLIC_API_URL is missing from environment variables"
-          );
+          const token = await SecureStore.getItemAsync("auth_token");
+
+          if (!token) {
+            setError("Please log in to view your profile and saved addresses.");
+            setUser(null);
+            return;
+          }
+
+          const response = await axios.get(`${baseUrl}/user/me`, {
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          });
+
+          if (response.data) {
+            setUser(response.data);
+          } else {
+            throw new Error(
+              "Invalid response profile format payload from server"
+            );
+          }
+        } catch (err: any) {
+          console.error("Profile Fetch Error:", err);
+
+          if (err.response?.status === 401) {
+            setError("Your session has expired. Please log in again.");
+            await SecureStore.deleteItemAsync("auth_token");
+          } else {
+            setError(
+              err.response?.data?.message ||
+                err.message ||
+                "Failed to load profile"
+            );
+          }
+        } finally {
+          setLoading(false);
         }
+      };
 
-        // Fetch the stored token securely from device storage
-        const token = await SecureStore.getItemAsync("auth_token");
-
-        if (!token) {
-          throw new Error(
-            "No authentication token found. Redirecting to login..."
-          );
-        }
-
-        // Query the /me route with your bearer verification token attached
-        const response = await axios.get(`${baseUrl}/user/me`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        });
-
-        if (response.data) {
-          setUser(response.data);
-        } else {
-          throw new Error(
-            "Invalid response profile format payload from server"
-          );
-        }
-      } catch (err: any) {
-        console.error("Profile Fetch Error:", err);
-
-        if (err.response?.status === 401) {
-          setError("Your session has expired. Please log in again.");
-          await SecureStore.deleteItemAsync("auth_token");
-        } else {
-          setError(
-            err.response?.data?.message ||
-              err.message ||
-              "Failed to load profile"
-          );
-        }
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    fetchProfile();
-  }, []);
+      fetchProfile();
+    }, [])
+  );
 
   return (
-    <SafeAreaView className="flex-1 bg-gray-50" edges={["top"]}>
-      <ProfileHeader
-        title="Profile"
-        rightElement={
-          <TouchableOpacity className="w-10 h-10 rounded-full bg-white items-center justify-center shadow-sm border border-gray-100">
-            <Ionicons name="ellipsis-horizontal" size={20} color="#0d0d0d" />
-          </TouchableOpacity>
-        }
-      />
+    <SafeAreaView style={{ flex: 1 }} className="flex-1 bg-gray-50" edges={["top"]}>
+      <ProfileHeader title="Profile" />
 
       {/* --- CASE 1: RETRIEVING DATA --- */}
       {loading ? (
-        <View className="flex-1 items-center justify-center">
+        <View style={{ flex: 1 }} className="flex-1 items-center justify-center">
           <ActivityIndicator size="large" color="#FF863B" />
         </View>
       ) : error ? (
         /* --- CASE 2: SECURE HANDSHAKE FAILURE --- */
-        <View className="flex-1 items-center justify-center px-6">
+        <View style={{ flex: 1 }} className="flex-1 items-center justify-center px-6">
           <Ionicons name="alert-circle-outline" size={48} color="#EF4444" />
           <Text className="text-gray-800 font-bold text-lg mt-2">
             Authentication Issue
@@ -201,15 +176,8 @@ export default function ProfileScreen() {
             /> */}
           </View>
 
-          {/* Group 3: Support & Settings */}
+          {/* Group 3: Orders */}
           <View className="bg-white rounded-3xl mx-4 py-2 mb-4 shadow-sm border border-gray-100">
-            {/* <MenuItem iconName="help-circle-outline" title="FAQs" onPress={() => {}} /> */}
-            <MenuItem
-              iconName="chatbubble-ellipses-outline"
-              title="User Reviews"
-              onPress={() => {}}
-              iconColor="#0DCC7B"
-            />
             <MenuItem
               iconName="list-outline"
               title="My Orders"
@@ -223,11 +191,8 @@ export default function ProfileScreen() {
               iconName="log-out-outline"
               title="Log Out"
               onPress={async () => {
-                // Completely erase the current token on sign out
+                clearCart();
                 await SecureStore.deleteItemAsync("auth_token");
-                await SecureStore.deleteItemAsync(
-                  `active_order_id_${user?.id}`
-                );
                 router.replace("/(auth)/login");
               }}
               iconColor="#FF4B4B"

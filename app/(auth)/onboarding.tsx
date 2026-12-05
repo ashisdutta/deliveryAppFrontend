@@ -1,19 +1,21 @@
 import axios from "axios";
 import * as Location from "expo-location";
 import { useLocalSearchParams, useRouter } from "expo-router";
+import * as SecureStore from "expo-secure-store";
 import React, { useEffect, useState } from "react";
 import { ActivityIndicator, Alert, ScrollView, Text, View } from "react-native";
 import AuthLayout from "../../src/components/AuthLayout";
 import FormInput from "../../src/components/FormInput";
 import PrimaryButton from "../../src/components/PrimaryButton";
+import { getLocationWithTimeout } from "../../src/utils/locationHelper";
 
 interface OnboardingParams {
-  phoneNumber: string;
-  token: string;
+  phoneNumber?: string;
+  token?: string;
 }
 
 export default function OnboardingScreen() {
-  const { phoneNumber, token } = useLocalSearchParams() as unknown as OnboardingParams;
+  const params = useLocalSearchParams() as OnboardingParams;
   const router = useRouter();
 
   // User profile fields
@@ -22,71 +24,176 @@ export default function OnboardingScreen() {
   // Address fields
   const [street, setStreet] = useState("");
   const [apartment, setApartment] = useState("");
-  const [city, setCity] = useState("Golaghat");
-  const [state, setState] = useState("Assam");
+  const [city, setCity] = useState("");
+  const [state, setState] = useState("");
   const [zipCode, setZipCode] = useState("");
   const [latitude, setLatitude] = useState<number | null>(null);
   const [longitude, setLongitude] = useState<number | null>(null);
+  const [originalGpsKey, setOriginalGpsKey] = useState("");
   const [loading, setLoading] = useState(false);
   const [fetchingLocation, setFetchingLocation] = useState(false);
 
   const API_URL = process.env.EXPO_PUBLIC_API_URL;
 
-  // Auto-fetch device location on mount
+  // Auto-fetch device location + prefill name if user already set one
   useEffect(() => {
-    const getDeviceLocation = async () => {
+    const loadInitialData = async () => {
+      try {
+        const authToken =
+          params.token || (await SecureStore.getItemAsync("auth_token"));
+        if (authToken && API_URL) {
+          axios
+            .get<{ name?: string | null }>(`${API_URL}/user/me`, {
+              headers: { Authorization: `Bearer ${authToken}` },
+            })
+            .then((res) => {
+              if (res.data?.name) setName(res.data.name);
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // Ignore
+      }
+
       try {
         setFetchingLocation(true);
 
-        // Request location permission
         const { status } = await Location.requestForegroundPermissionsAsync();
 
         if (status !== "granted") {
           Alert.alert(
             "Location Permission",
-            "Location access was denied. You can add it manually."
+            "Location access was denied. Please enter your address details below."
           );
-          setLatitude(26.52);
-          setLongitude(93.96);
           return;
         }
 
-        // Get current GPS position
-        const currentPosition = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
+        const currentPosition = await getLocationWithTimeout(4000);
+
+        if (!currentPosition) {
+          return;
+        }
+
+        const lat = currentPosition.coords.latitude;
+        const lng = currentPosition.coords.longitude;
+        setLatitude(lat);
+        setLongitude(lng);
+
+        const geocodeResults = await Location.reverseGeocodeAsync({
+          latitude: lat,
+          longitude: lng,
         });
 
-        setLatitude(currentPosition.coords.latitude);
-        setLongitude(currentPosition.coords.longitude);
+        if (geocodeResults.length > 0) {
+          const place = geocodeResults[0];
+          const detectedStreet = [place.name, place.street]
+            .filter(Boolean)
+            .join(", ");
+          const detectedCity =
+            place.city || place.subregion || place.district || "";
+          const detectedState = place.region || "";
+          const detectedZip = place.postalCode || "";
+
+          if (detectedStreet) setStreet(detectedStreet);
+          if (detectedCity) setCity(detectedCity);
+          if (detectedState) setState(detectedState);
+          if (detectedZip) setZipCode(detectedZip);
+
+          setOriginalGpsKey(
+            `${detectedStreet}|${detectedCity}|${detectedState}|${detectedZip}`
+              .toLowerCase()
+              .trim()
+          );
+        }
       } catch (err) {
-        console.error("Error fetching location:", err);
-        // Use fallback coordinates
-        setLatitude(26.52);
-        setLongitude(93.96);
+        console.warn("Location auto-fetch unavailable:", err);
       } finally {
         setFetchingLocation(false);
       }
     };
 
-    getDeviceLocation();
-  }, []);
+    loadInitialData();
+  }, [API_URL, params.token]);
+
+  const resolveCoordinates = async (): Promise<{ lat: number; lng: number }> => {
+    const currentKey = `${street.trim()}|${city.trim()}|${state.trim()}|${zipCode.trim()}`
+      .toLowerCase()
+      .trim();
+
+    if (
+      latitude !== null &&
+      longitude !== null &&
+      originalGpsKey.length > 0 &&
+      currentKey === originalGpsKey
+    ) {
+      return { lat: latitude, lng: longitude };
+    }
+
+    const fullQuery = `${street.trim()}, ${city.trim()}, ${state.trim()}, ${zipCode.trim()}, India`;
+    const fullResults = await Location.geocodeAsync(fullQuery);
+    if (fullResults.length > 0) {
+      return { lat: fullResults[0].latitude, lng: fullResults[0].longitude };
+    }
+
+    const broaderQuery = `${city.trim()}, ${state.trim()}, ${zipCode.trim()}, India`;
+    const broaderResults = await Location.geocodeAsync(broaderQuery);
+    if (broaderResults.length > 0) {
+      return {
+        lat: broaderResults[0].latitude,
+        lng: broaderResults[0].longitude,
+      };
+    }
+
+    throw new Error(
+      "Could not pinpoint coordinates for this address. Please check your street, city, state, and zip code."
+    );
+  };
 
   const handleComplete = async () => {
-    if (!name.trim() || !street.trim() || !zipCode.trim()) {
+    if (name.trim().length < 2) {
       Alert.alert(
         "Validation Error",
-        "Please fill in name, street address, and zip code"
+        "Please enter your full name (at least 2 characters)."
+      );
+      return;
+    }
+
+    if (!street.trim() || !city.trim() || !state.trim() || !zipCode.trim()) {
+      Alert.alert(
+        "Validation Error",
+        "Please fill in street address, city, state, and zip code."
       );
       return;
     }
 
     setLoading(true);
     try {
+      const authToken =
+        params.token || (await SecureStore.getItemAsync("auth_token"));
+      if (!authToken) {
+        Alert.alert("Session Expired", "Please log in again.");
+        router.replace("/(auth)/login");
+        return;
+      }
+
+      const coords = await resolveCoordinates();
+
       const formattedStreet = apartment.trim()
         ? `Apt ${apartment.trim()}, ${street.trim()}`
         : street.trim();
 
-      // Create address using the /address endpoint
+      // 1. Save user's name so profile completion persists
+      await axios.put(
+        `${API_URL}/user/update`,
+        { name: name.trim() },
+        {
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+          },
+        }
+      );
+
+      // 2. Save initial default address
       const addressResponse = await axios.post(
         `${API_URL}/user/address`,
         {
@@ -95,34 +202,44 @@ export default function OnboardingScreen() {
           state: state.trim(),
           zipCode: zipCode.trim(),
           country: "India",
-          latitude: latitude ?? 26.52,
-          longitude: longitude ?? 93.96,
-          label: "Home", // Default label for initial address
+          latitude: coords.lat,
+          longitude: coords.lng,
+          label: "Home",
+          isDefault: true,
         },
         {
           headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${authToken}`,
           },
         }
       );
 
       if (addressResponse.status === 201 || addressResponse.data.success) {
-        // Navigate to menu page
         router.replace("/(customer)/menu");
       }
     } catch (error: any) {
       console.error(
-        "Address Creation Error:",
+        "Onboarding Completion Error:",
         error.response?.data || error.message
       );
       Alert.alert(
         "Error",
         error.response?.data?.message ||
           error.response?.data?.errors?._errors?.[0] ||
-          "Failed to save address"
+          error.message ||
+          "Failed to complete profile setup"
       );
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleBack = async () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      await SecureStore.deleteItemAsync("auth_token");
+      router.replace("/(auth)/login");
     }
   };
 
@@ -130,9 +247,18 @@ export default function OnboardingScreen() {
     <AuthLayout
       title="Welcome!"
       subtitle="Complete your profile to get started with amazing food delivery."
+      onBack={handleBack}
     >
       <ScrollView showsVerticalScrollIndicator={false} className="flex-1">
         {/* User Profile Section */}
+        {fetchingLocation && (
+          <View className="mt-4 bg-primary/10 rounded-2xl p-3 flex-row items-center gap-3">
+            <ActivityIndicator size="small" color="#FF863B" />
+            <Text className="text-primary font-medium text-sm">
+              Detecting your location...
+            </Text>
+          </View>
+        )}
         <Text className="mt-6 text-lg font-semibold text-text">Personal Info</Text>
         <FormInput
           label="Full Name"
@@ -198,8 +324,10 @@ export default function OnboardingScreen() {
               title="Continue to Menu"
               onPress={handleComplete}
               disabled={
-                !name.trim() ||
+                name.trim().length < 2 ||
                 !street.trim() ||
+                !city.trim() ||
+                !state.trim() ||
                 !zipCode.trim() ||
                 loading ||
                 fetchingLocation

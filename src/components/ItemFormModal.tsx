@@ -27,16 +27,32 @@ export interface ItemFormData {
   category: string;
   imageUrl: string;
   isAvailable: boolean;
+  isVeg: boolean;
 }
 
 interface ItemFormModalProps {
   visible: boolean;
   initialData: ItemFormData | null;
   onClose: () => void;
-  onSave: (data: ItemFormData) => void;
+  onSave: (data: ItemFormData) => Promise<void> | void;
 }
 
-const CATEGORIES = ["Burger", "Pizza", "Beverages", "Sandwich", "Desserts"];
+export const OWNER_ITEM_CATEGORIES = [
+  { label: "Burger", enumValue: "BURGER" },
+  { label: "Pizza", enumValue: "PIZZA" },
+  { label: "Biryani", enumValue: "BIRYANI" },
+  { label: "Momos", enumValue: "MOMO" },
+  { label: "Chinese", enumValue: "CHINESE" },
+  { label: "Rolls", enumValue: "ROLLS" },
+  { label: "North Indian", enumValue: "NORTH_INDIAN" },
+  { label: "South Indian", enumValue: "SOUTH_INDIAN" },
+  { label: "Thali", enumValue: "THALI" },
+  { label: "Sandwich", enumValue: "SANDWICH" },
+  { label: "Snacks", enumValue: "SNACKS" },
+  { label: "Desserts", enumValue: "DESSERTS" },
+  { label: "Beverages", enumValue: "BEVERAGES" },
+  { label: "Others", enumValue: "OTHERS" },
+];
 
 export default function ItemFormModal({
   visible,
@@ -48,12 +64,14 @@ export default function ItemFormModal({
     name: "",
     description: "",
     price: "",
-    category: "Burger",
+    category: "BURGER",
     imageUrl: "",
     isAvailable: true,
+    isVeg: true,
   });
 
   const [isUploading, setIsUploading] = useState(false);
+  const [saving, setSaving] = useState(false);
   const API_URL = process.env.EXPO_PUBLIC_API_URL;
 
   useEffect(() => {
@@ -64,9 +82,10 @@ export default function ItemFormModal({
         name: "",
         description: "",
         price: "",
-        category: "Burger",
+        category: "BURGER",
         imageUrl: "",
         isAvailable: true,
+        isVeg: true,
       });
     }
   }, [initialData, visible]);
@@ -83,7 +102,7 @@ export default function ItemFormModal({
     }
 
     const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: "images" as any, // Cast to any to bypass the TS type check
+      mediaTypes: "images" as any,
       allowsEditing: true,
       aspect: [1, 1],
       quality: 0.8,
@@ -109,23 +128,18 @@ export default function ItemFormModal({
     try {
       const token = await SecureStore.getItemAsync("auth_token");
 
-      // 1. Fetch credentials from your backend using Axios as normal
       const authResponse = await axios.get(`${API_URL}/upload/imagekit-auth`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       const { signature, expire, token: imageKitToken } = authResponse.data;
 
-      // 2. Parse file properties explicitly
       const filename = uri.split("/").pop() || `upload-${Date.now()}.jpg`;
       const match = /\.(\w+)$/.exec(filename);
       const fileType = match ? `image/${match[1]}` : `image/jpeg`;
 
-      // 3. Construct FormData explicitly
       const fileData = new FormData();
-
-      // We cast to any here to stop TypeScript from complaining about the custom object layout
       fileData.append("file", {
-        uri: uri,
+        uri,
         name: filename,
         type: fileType,
       } as any);
@@ -140,8 +154,6 @@ export default function ItemFormModal({
       fileData.append("folder", "/menu_items");
       fileData.append("fileName", filename);
 
-      // 4. Use native fetch instead of Axios for the direct ImageKit call
-      // DO NOT add a "Content-Type" header here manually. Let fetch generate the multipart boundary string natively.
       const response = await fetch(
         "https://upload.imagekit.io/api/v1/files/upload",
         {
@@ -157,8 +169,7 @@ export default function ItemFormModal({
         throw new Error(responseData.message || "Failed to upload to ImageKit");
       }
 
-      // 5. Update state with the clean cloud URL string
-      setFormData((prev: any) => ({ ...prev, imageUrl: responseData.url }));
+      setFormData((prev) => ({ ...prev, imageUrl: responseData.url }));
     } catch (error) {
       console.error("Upload Error Detailed Log:", error);
       Alert.alert("Upload Failed", "Could not complete image upload.");
@@ -167,12 +178,28 @@ export default function ItemFormModal({
     }
   };
 
-  const handleSave = () => {
-    if (!formData.name || !formData.price || !formData.category) {
-      Alert.alert("Error", "Please fill in the Name, Price, and Category.");
+  const handleSave = async () => {
+    if (saving || isUploading) return;
+    const numericPrice = Number(formData.price);
+    if (!formData.name.trim() || !formData.category) {
+      Alert.alert("Error", "Please enter an item name and category.");
       return;
     }
-    onSave(formData);
+    if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+      Alert.alert("Invalid Price", "Please enter a valid positive price.");
+      return;
+    }
+
+    try {
+      setSaving(true);
+      await onSave({
+        ...formData,
+        name: formData.name.trim(),
+        description: formData.description.trim(),
+      });
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -248,7 +275,7 @@ export default function ItemFormModal({
             </View>
             <View className="mb-4">
               <Text className="text-sm font-bold text-text-muted uppercase tracking-wider mb-2">
-                Price ($) *
+                Price (₹) *
               </Text>
               <View className="bg-gray-50 rounded-2xl p-4 border border-gray-100">
                 <TextInput
@@ -270,22 +297,26 @@ export default function ItemFormModal({
                 showsHorizontalScrollIndicator={false}
                 className="flex-row"
               >
-                {CATEGORIES.map((cat) => (
+                {OWNER_ITEM_CATEGORIES.map((cat) => (
                   <TouchableOpacity
-                    key={cat}
-                    onPress={() => setFormData({ ...formData, category: cat })}
+                    key={cat.enumValue}
+                    onPress={() =>
+                      setFormData({ ...formData, category: cat.enumValue })
+                    }
                     className={`px-4 py-2 rounded-full mr-2 border ${
-                      formData.category === cat
+                      formData.category === cat.enumValue
                         ? "bg-black border-black"
                         : "bg-white border-gray-200"
                     }`}
                   >
                     <Text
                       className={`font-semibold ${
-                        formData.category === cat ? "text-white" : "text-text"
+                        formData.category === cat.enumValue
+                          ? "text-white"
+                          : "text-text"
                       }`}
                     >
-                      {cat}
+                      {cat.label}
                     </Text>
                   </TouchableOpacity>
                 ))}
@@ -309,12 +340,23 @@ export default function ItemFormModal({
                 />
               </View>
             </View>
+            <View className="flex-row items-center justify-between bg-gray-50 rounded-2xl p-4 border border-gray-100 mb-3">
+              <Text className="text-base font-bold text-text">
+                Pure Veg Dish
+              </Text>
+              <Switch
+                trackColor={{ false: "#FECACA", true: "#86efac" }}
+                thumbColor={formData.isVeg ? "#16a34a" : "#ef4444"}
+                onValueChange={(val) =>
+                  setFormData({ ...formData, isVeg: val })
+                }
+                value={formData.isVeg}
+              />
+            </View>
             <View className="flex-row items-center justify-between bg-gray-50 rounded-2xl p-4 border border-gray-100 mb-8">
-              <View>
-                <Text className="text-base font-bold text-text">
-                  Currently Available
-                </Text>
-              </View>
+              <Text className="text-base font-bold text-text">
+                Currently Available
+              </Text>
               <Switch
                 trackColor={{ false: "#E5E7EB", true: "#86efac" }}
                 thumbColor={formData.isAvailable ? "#16a34a" : "#f3f4f6"}
@@ -327,9 +369,9 @@ export default function ItemFormModal({
           </ScrollView>
           <View className="px-6 pt-4 border-t border-gray-100">
             <PrimaryButton
-              title="Save Item Details"
+              title={saving ? "Saving..." : "Save Item Details"}
               onPress={handleSave}
-              disabled={isUploading}
+              disabled={isUploading || saving}
             />
           </View>
         </View>

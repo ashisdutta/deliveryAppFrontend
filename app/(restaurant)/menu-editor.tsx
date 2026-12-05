@@ -1,12 +1,13 @@
 import { Ionicons } from "@expo/vector-icons";
 import axios from "axios";
+import { Image } from "expo-image";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import * as SecureStore from "expo-secure-store";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
-  Image,
+  RefreshControl,
   ScrollView,
   Switch,
   Text,
@@ -15,40 +16,35 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
-// IMPORT THE MODAL
 import ItemFormModal, {
   ItemFormData,
+  OWNER_ITEM_CATEGORIES,
 } from "../../src/components/ItemFormModal";
 
-// Title case for UI Display
 const CATEGORIES = [
-  "All",
-  "Burger",
-  "Pizza",
-  "Beverages",
-  "Sandwich",
-  "Desserts",
+  { label: "All", enumValue: "ALL" },
+  ...OWNER_ITEM_CATEGORIES,
 ];
 
 export default function MenuEditorScreen() {
   const router = useRouter();
-  // 1. Get the dynamic restaurantId from the URL params!
   const { restaurantId } = useLocalSearchParams<{ restaurantId: string }>();
 
   const [loading, setLoading] = useState(false);
-  const [activeCat, setActiveCat] = useState("All");
-  const [menuItems, setMenuItems] = useState<any[]>([]); // Start empty
+  const [refreshing, setRefreshing] = useState(false);
+  const [activeCat, setActiveCat] = useState("ALL");
+  const [menuItems, setMenuItems] = useState<any[]>([]);
 
-  // --- MODAL STATE ---
   const [isModalVisible, setModalVisible] = useState(false);
   const [editingItem, setEditingItem] = useState<ItemFormData | null>(null);
+  const hasMenuRef = useRef(false);
+  hasMenuRef.current = menuItems.length > 0;
 
   const API_URL = process.env.EXPO_PUBLIC_API_URL;
 
-  // --- FETCH ITEMS (GET) ---
-  const fetchMenu = async () => {
+  const fetchMenu = useCallback(async () => {
     if (!restaurantId) return;
-    setLoading(true);
+    if (!hasMenuRef.current) setLoading(true);
     try {
       const token = await SecureStore.getItemAsync("auth_token");
       const response = await axios.get(
@@ -64,26 +60,21 @@ export default function MenuEditorScreen() {
       Alert.alert("Error", "Could not load menu items from server.");
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
-  };
+  }, [API_URL, restaurantId]);
 
-  // Fetch when screen loads
   useEffect(() => {
     fetchMenu();
-  }, [restaurantId]);
+  }, [fetchMenu]);
 
-  // Filter items. We lowercase both sides to safely match "BURGER" from DB to "Burger" in UI
   const filteredItems =
-    activeCat === "All"
+    activeCat === "ALL"
       ? menuItems
-      : menuItems.filter(
-          (item) => item.category?.toLowerCase() === activeCat.toLowerCase()
-        );
+      : menuItems.filter((item) => item.category === activeCat);
 
-  // --- TOGGLE STOCK (PATCH) ---
   const toggleAvailability = async (id: string, currentStatus: boolean) => {
     const newStatus = !currentStatus;
-    // 1. Optimistic UI update (feels instant to user)
     setMenuItems((prev) =>
       prev.map((item) =>
         item.id === id ? { ...item, isAvailable: newStatus } : item
@@ -91,21 +82,18 @@ export default function MenuEditorScreen() {
     );
 
     try {
-      // 2. Background API call
       const token = await SecureStore.getItemAsync("auth_token");
       await axios.patch(
         `${API_URL}/restaurant/item/${id}`,
         { isAvailable: newStatus },
         { headers: { Authorization: `Bearer ${token}` } }
       );
-    } catch (error) {
-      // Revert if it fails
+    } catch {
       Alert.alert("Error", "Could not update availability.");
       fetchMenu();
     }
   };
 
-  // --- DELETE ITEM (DELETE) ---
   const deleteItem = (id: string) => {
     Alert.alert(
       "Delete Item",
@@ -121,9 +109,8 @@ export default function MenuEditorScreen() {
               await axios.delete(`${API_URL}/restaurant/delete-item/${id}`, {
                 headers: { Authorization: `Bearer ${token}` },
               });
-              // Refresh the list after deleting
               fetchMenu();
-            } catch (error) {
+            } catch {
               Alert.alert("Error", "Failed to delete item.");
             }
           },
@@ -132,41 +119,31 @@ export default function MenuEditorScreen() {
     );
   };
 
-  // --- OPEN MODAL FOR NEW ITEM ---
   const handleOpenCreate = () => {
     setEditingItem(null);
     setModalVisible(true);
   };
 
-  // --- OPEN MODAL FOR EDITING ---
   const handleOpenEdit = (item: any) => {
-    const safeCategory = item.category
-      ? item.category.charAt(0).toUpperCase() +
-        item.category.slice(1).toLowerCase()
-      : "Burger";
     setEditingItem({
       id: item.id,
       name: item.name,
       description: item.description || "",
       price: item.price.toString(),
-      // Format category for the UI Modal (e.g. "BURGER" -> "Burger")
-      category: safeCategory,
+      category: item.category || "BURGER",
       imageUrl: item.imageUrl || "",
       isAvailable: item.isAvailable,
+      isVeg: item.isVeg ?? true,
     });
     setModalVisible(true);
   };
 
-  // --- SAVE FORM (POST / PATCH) ---
   const handleSaveItem = async (data: ItemFormData) => {
     const token = await SecureStore.getItemAsync("auth_token");
-
-    // Most backends using Prisma Enums expect ALL_CAPS
     const formattedCategory = data.category.toUpperCase();
 
     try {
       if (data.id) {
-        // --- EDIT EXISTING ITEM ---
         await axios.patch(
           `${API_URL}/restaurant/item/${data.id}`,
           {
@@ -175,12 +152,12 @@ export default function MenuEditorScreen() {
             description: data.description,
             imageUrl: data.imageUrl,
             isAvailable: data.isAvailable,
+            isVeg: data.isVeg,
             category: formattedCategory,
           },
           { headers: { Authorization: `Bearer ${token}` } }
         );
       } else {
-        // --- CREATE NEW ITEM ---
         await axios.post(
           `${API_URL}/restaurant/add-item`,
           {
@@ -188,15 +165,15 @@ export default function MenuEditorScreen() {
             description: data.description,
             price: Number(data.price),
             imageUrl: data.imageUrl,
-            category: formattedCategory, // Pass upper case
-            restaurantId: restaurantId, // Use the dynamic ID from the URL!
+            category: formattedCategory,
+            restaurantId,
             isAvailable: data.isAvailable,
+            isVeg: data.isVeg,
           },
           { headers: { Authorization: `Bearer ${token}` } }
         );
       }
 
-      // Refresh list to show new data and close modal
       fetchMenu();
       setModalVisible(false);
     } catch (error: any) {
@@ -209,8 +186,7 @@ export default function MenuEditorScreen() {
   };
 
   return (
-    <SafeAreaView className="flex-1 bg-gray-50">
-      {/* Header */}
+    <SafeAreaView style={{ flex: 1 }} className="flex-1 bg-gray-50">
       <View className="px-6 py-4 bg-white border-b border-gray-100 flex-row justify-between items-center">
         <View className="flex-row items-center gap-4">
           <TouchableOpacity
@@ -230,7 +206,6 @@ export default function MenuEditorScreen() {
         </TouchableOpacity>
       </View>
 
-      {/* Category Pills */}
       <View className="bg-white pb-4">
         <ScrollView
           horizontal
@@ -239,37 +214,49 @@ export default function MenuEditorScreen() {
         >
           {CATEGORIES.map((cat) => (
             <TouchableOpacity
-              key={cat}
-              onPress={() => setActiveCat(cat)}
+              key={cat.enumValue}
+              onPress={() => setActiveCat(cat.enumValue)}
               className={`px-5 py-2 rounded-full mr-3 border ${
-                activeCat === cat
+                activeCat === cat.enumValue
                   ? "bg-black border-black"
                   : "bg-white border-gray-200"
               }`}
             >
               <Text
                 className={`font-semibold ${
-                  activeCat === cat ? "text-white" : "text-text"
+                  activeCat === cat.enumValue ? "text-white" : "text-text"
                 }`}
               >
-                {cat}
+                {cat.label}
               </Text>
             </TouchableOpacity>
           ))}
         </ScrollView>
       </View>
 
-      {/* Menu Items List */}
-      {loading ? (
-        <View className="flex-1 items-center justify-center">
+      {loading && !refreshing ? (
+        <View style={{ flex: 1 }} className="flex-1 items-center justify-center">
           <ActivityIndicator size="large" color="#FF863B" />
         </View>
       ) : (
-        <ScrollView className="p-6" showsVerticalScrollIndicator={false}>
+        <ScrollView
+          className="p-6"
+          showsVerticalScrollIndicator={false}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => {
+                setRefreshing(true);
+                fetchMenu();
+              }}
+              colors={["#FF863B"]}
+            />
+          }
+        >
           {filteredItems.length === 0 ? (
             <View className="items-center mt-10">
               <Text className="text-text-muted">
-                No items found in {activeCat}.
+                No items found in this category.
               </Text>
             </View>
           ) : (
@@ -280,11 +267,18 @@ export default function MenuEditorScreen() {
                   !item.isAvailable && "opacity-60"
                 }`}
               >
-                {/* Safe image rendering (fallback if no url) */}
                 {item.imageUrl ? (
                   <Image
                     source={{ uri: item.imageUrl }}
-                    className="w-20 h-20 rounded-2xl bg-gray-100 mr-4"
+                    style={{
+                      width: 80,
+                      height: 80,
+                      borderRadius: 16,
+                      backgroundColor: "#F3F4F6",
+                      marginRight: 16,
+                    }}
+                    contentFit="cover"
+                    cachePolicy="memory-disk"
                   />
                 ) : (
                   <View className="w-20 h-20 rounded-2xl bg-gray-100 mr-4 items-center justify-center">
@@ -301,7 +295,7 @@ export default function MenuEditorScreen() {
                       {item.name}
                     </Text>
                     <Text className="text-lg font-bold text-primary mt-1">
-                      ${item.price.toFixed(2)}
+                      ₹{item.price.toFixed(2)}
                     </Text>
                   </View>
 
@@ -347,7 +341,6 @@ export default function MenuEditorScreen() {
         </ScrollView>
       )}
 
-      {/* MODAL */}
       <ItemFormModal
         visible={isModalVisible}
         initialData={editingItem}

@@ -1,12 +1,13 @@
 import { Ionicons } from "@expo/vector-icons";
 import axios from "axios";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import * as SecureStore from "expo-secure-store";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Modal,
+  RefreshControl,
   ScrollView,
   Switch,
   Text,
@@ -17,36 +18,28 @@ import { SafeAreaView } from "react-native-safe-area-context";
 
 export default function RestaurantDashboard() {
   const router = useRouter();
-  // 1. Get the ID passed from the Selection Screen
   const { restaurantId } = useLocalSearchParams<{ restaurantId: string }>();
 
   const [restaurant, setRestaurant] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [isOpen, setIsOpen] = useState(false);
+  const [togglingStatus, setTogglingStatus] = useState(false);
 
-  // --- NEW: Dashboard Stats State ---
   const [stats, setStats] = useState({
     count: 0,
     revenue: 0,
     todaysOrdersList: [],
   });
-  const [isModalVisible, setModalVisible] = useState(false); // Controls the popup
+  const [isModalVisible, setModalVisible] = useState(false);
 
   const API_URL = process.env.EXPO_PUBLIC_API_URL;
 
-  useEffect(() => {
-    if (restaurantId) {
-      fetchRestaurantDetails();
-      fetchDashboardStats(); // Fetch stats as soon as the dashboard loads
-    }
-  }, [restaurantId]);
-
-  // 2. Fetch standard restaurant data (name, open/close status)
-  const fetchRestaurantDetails = async () => {
+  const fetchRestaurantDetails = useCallback(async () => {
     try {
       const token = await SecureStore.getItemAsync("auth_token");
       const response = await axios.get(
-        `${API_URL}/customer/restaurants/${restaurantId}`,
+        `${API_URL}/restaurant/owner/${restaurantId}`,
         {
           headers: { Authorization: `Bearer ${token}` },
         }
@@ -60,10 +53,9 @@ export default function RestaurantDashboard() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [API_URL, restaurantId]);
 
-  // 3. --- NEW: Fetch Today's Dashboard Stats ---
-  const fetchDashboardStats = async () => {
+  const fetchDashboardStats = useCallback(async () => {
     try {
       const token = await SecureStore.getItemAsync("auth_token");
       const response = await axios.get(
@@ -72,7 +64,6 @@ export default function RestaurantDashboard() {
           headers: { Authorization: `Bearer ${token}` },
         }
       );
-      // Map the response data to our local state
       setStats({
         count: response.data.todayOrderCount || 0,
         revenue: response.data.todayRevenue || 0,
@@ -81,10 +72,26 @@ export default function RestaurantDashboard() {
     } catch (error) {
       console.error("Failed to load dashboard stats", error);
     }
+  }, [API_URL, restaurantId]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (restaurantId) {
+        fetchRestaurantDetails();
+        fetchDashboardStats();
+      }
+    }, [restaurantId, fetchRestaurantDetails, fetchDashboardStats])
+  );
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    await Promise.all([fetchRestaurantDetails(), fetchDashboardStats()]);
+    setRefreshing(false);
   };
 
-  // 4. Toggle Open/Close Status
   const toggleRestaurantStatus = async () => {
+    if (togglingStatus) return;
+    setTogglingStatus(true);
     try {
       const token = await SecureStore.getItemAsync("auth_token");
       const response = await axios.patch(
@@ -95,26 +102,37 @@ export default function RestaurantDashboard() {
         }
       );
       setIsOpen(response.data.isOpen);
-    } catch (error) {
+    } catch {
       Alert.alert("Error", "Failed to update status");
+    } finally {
+      setTogglingStatus(false);
     }
   };
 
   if (loading) {
     return (
-      <View className="flex-1 items-center justify-center bg-white">
+      <View
+        style={{ flex: 1 }}
+        className="flex-1 items-center justify-center bg-white"
+      >
         <ActivityIndicator size="large" color="#FF863B" />
       </View>
     );
   }
 
+  const isApproved =
+    restaurant?.status === "APPROVED" && restaurant?.isVerified;
+
   return (
-    <SafeAreaView className="flex-1 bg-gray-50">
-      {/* Header showing Real Name */}
+    <SafeAreaView style={{ flex: 1 }} className="flex-1 bg-gray-50">
       <View className="px-6 pt-6 pb-4 bg-white border-b border-gray-100 flex-row justify-between items-center">
-        <View>
+        <View className="flex-1 pr-3">
           <TouchableOpacity
-            onPress={() => router.back()}
+            onPress={() =>
+              router.canGoBack()
+                ? router.back()
+                : router.replace("/(restaurant)/select-restaurant")
+            }
             className="flex-row items-center mb-1"
           >
             <Ionicons name="arrow-back" size={14} color="#9ca3af" />
@@ -122,12 +140,11 @@ export default function RestaurantDashboard() {
               Switch Restaurant
             </Text>
           </TouchableOpacity>
-          <Text className="text-2xl font-bold text-text">
+          <Text className="text-2xl font-bold text-text" numberOfLines={1}>
             {restaurant?.name}
           </Text>
         </View>
 
-        {/* PROPERLY ATTACHED ONPRESS HERE */}
         <TouchableOpacity
           onPress={() => router.push("/(restaurant)/profile")}
           className="w-12 h-12 bg-gray-100 rounded-full items-center justify-center"
@@ -139,8 +156,29 @@ export default function RestaurantDashboard() {
       <ScrollView
         showsVerticalScrollIndicator={false}
         contentContainerStyle={{ padding: 24 }}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
+            colors={["#FF863B"]}
+          />
+        }
       >
-        {/* Real-time Toggle Status */}
+        {restaurant && !isApproved && (
+          <View className="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-6 flex-row items-center gap-3">
+            <Ionicons name="time-outline" size={22} color="#D97706" />
+            <View className="flex-1">
+              <Text className="text-amber-800 font-bold text-sm">
+                Status: {restaurant.status}
+              </Text>
+              <Text className="text-amber-700 text-xs mt-0.5">
+                Your restaurant is pending verification before customers can
+                view it.
+              </Text>
+            </View>
+          </View>
+        )}
+
         <View className="bg-white rounded-4xl p-6 shadow-sm border border-gray-100 mb-6 flex-row items-center justify-between">
           <View className="flex-row items-center gap-4">
             <View
@@ -167,12 +205,14 @@ export default function RestaurantDashboard() {
               </Text>
             </View>
           </View>
-          <Switch onValueChange={toggleRestaurantStatus} value={isOpen} />
+          <Switch
+            onValueChange={toggleRestaurantStatus}
+            value={isOpen}
+            disabled={togglingStatus}
+          />
         </View>
 
-        {/* Quick Stats */}
         <View className="flex-row justify-between mb-8">
-          {/* --- NEW: Clickable Today's Orders Card --- */}
           <TouchableOpacity
             onPress={() => setModalVisible(true)}
             activeOpacity={0.7}
@@ -182,21 +222,19 @@ export default function RestaurantDashboard() {
               <Text className="text-3xl font-bold text-text mb-1">
                 {stats.count}
               </Text>
-              <Text className="text-sm text-text-muted">Today's Orders</Text>
+              <Text className="text-sm text-text-muted">Today&apos;s Orders</Text>
             </View>
-            {/* Added a small prompt so the user knows it's clickable */}
             <Text className="text-xs font-bold text-primary mt-3">
               View List &rarr;
             </Text>
           </TouchableOpacity>
 
-          {/* --- NEW: Dynamic Today's Revenue Card --- */}
           <View className="w-[48%] bg-white rounded-3xl p-5 shadow-sm border border-gray-100 justify-between">
             <View>
               <Text className="text-3xl font-bold text-text mb-1">
-                ${stats.revenue.toFixed(2)}
+                ₹{stats.revenue.toFixed(2)}
               </Text>
-              <Text className="text-sm text-text-muted">Today's Revenue</Text>
+              <Text className="text-sm text-text-muted">Today&apos;s Revenue</Text>
             </View>
           </View>
         </View>
@@ -226,24 +264,24 @@ export default function RestaurantDashboard() {
             }
           >
             <Text className="text-base font-bold text-text">
-              Menu & Pricing
+              Menu &amp; Pricing
             </Text>
             <Ionicons name="chevron-forward" size={20} color="#9ca3af" />
           </TouchableOpacity>
         </View>
       </ScrollView>
 
-      {/* --- NEW: TODAY'S ORDERS MODAL --- */}
       <Modal
         visible={isModalVisible}
         animationType="slide"
         presentationStyle="pageSheet"
         onRequestClose={() => setModalVisible(false)}
       >
-        <SafeAreaView className="flex-1 bg-gray-50">
-          {/* Modal Header */}
+        <SafeAreaView style={{ flex: 1 }} className="flex-1 bg-gray-50">
           <View className="px-6 py-4 bg-white border-b border-gray-100 flex-row justify-between items-center">
-            <Text className="text-2xl font-bold text-text">Today's Orders</Text>
+            <Text className="text-2xl font-bold text-text">
+              Today&apos;s Orders
+            </Text>
             <TouchableOpacity
               onPress={() => setModalVisible(false)}
               className="w-10 h-10 bg-gray-50 rounded-full items-center justify-center"
@@ -252,7 +290,6 @@ export default function RestaurantDashboard() {
             </TouchableOpacity>
           </View>
 
-          {/* Modal List */}
           <ScrollView className="p-6" showsVerticalScrollIndicator={false}>
             {stats.todaysOrdersList.length === 0 ? (
               <View className="items-center justify-center py-20">
@@ -272,13 +309,13 @@ export default function RestaurantDashboard() {
                       #{order.id.split("-")[0].toUpperCase()}
                     </Text>
                     <Text className="text-lg font-bold text-primary">
-                      ${order.totalAmount.toFixed(2)}
+                      ₹{order.totalAmount.toFixed(2)}
                     </Text>
                   </View>
 
                   <View className="mb-3">
                     <Text className="text-sm font-bold text-text mb-1">
-                      {order.user?.name || "Guest User"}
+                      {order.user?.name || "Customer"}
                     </Text>
                     {order.items.map((item: any, i: number) => (
                       <Text key={i} className="text-sm text-text-muted">

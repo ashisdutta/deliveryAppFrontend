@@ -1,10 +1,11 @@
 import { useRazorpay } from "@codearcade/expo-razorpay";
 import { Ionicons } from "@expo/vector-icons";
 import axios from "axios";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import * as SecureStore from "expo-secure-store";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { Alert, ScrollView, Text, TouchableOpacity, View } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 
 import BackButton from "../../src/components/BackButton";
 import PrimaryButton from "../../src/components/PrimaryButton";
@@ -16,6 +17,15 @@ const PAYMENT_METHODS = [
   { id: "cash", title: "Cash on Delivery", icon: "cash-outline" as const },
 ];
 
+interface ActiveAddress {
+  id: string;
+  street: string;
+  city: string;
+  state: string;
+  zipCode: string;
+  label?: string | null;
+}
+
 export default function CheckoutScreen() {
   const router = useRouter();
   const { cartItems, clearCart } = useCart();
@@ -24,11 +34,15 @@ export default function CheckoutScreen() {
   const [method, setMethod] = useState("upi");
   const [isProcessing, setIsProcessing] = useState(false);
 
-  // --- Dynamic Address State ---
   const [addressId, setAddressId] = useState<string | null>(null);
+  const [activeAddressText, setActiveAddressText] = useState<string>("");
   const [loadingAddress, setLoadingAddress] = useState(true);
+  const [priceError, setPriceError] = useState<string | null>(null);
+  const [userPrefill, setUserPrefill] = useState({
+    name: "Customer",
+    contact: "",
+  });
 
-  // --- Backend Calculated Total ---
   const [breakdown, setBreakdown] = useState({
     subTotal: 0,
     deliveryFee: 0,
@@ -38,56 +52,147 @@ export default function CheckoutScreen() {
 
   const API_URL = process.env.EXPO_PUBLIC_API_URL;
 
-  useEffect(() => {
-    const fetchSavedAddress = async () => {
-      try {
-        const token = await SecureStore.getItemAsync("auth_token");
+  useFocusEffect(
+    useCallback(() => {
+      const fetchSavedAddressAndPrice = async () => {
+        setLoadingAddress(true);
+        setPriceError(null);
+        try {
+          const token = await SecureStore.getItemAsync("auth_token");
+          if (!token) {
+            setAddressId(null);
+            setPriceError("Please log in to complete checkout.");
+            return;
+          }
 
-        // Hits the new streamlined single-object endpoint
-        const response = await axios.get(`${API_URL}/user/addresses/default`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-
-        const activeAddress = response.data;
-
-        // Bypasses the array map completely
-        if (activeAddress && activeAddress.id) {
-          setAddressId(activeAddress.id);
-
-          // Fetch the calculated prices from backend
-          const formattedItems = cartItems.map((item) => ({
-            menuItemId: item.id,
-            quantity: Number(item.quantity),
-          }));
-
-          const payload = {
-            restaurantId: cartItems[0].restaurantId,
-            addressId: activeAddress.id,
-            items: formattedItems,
-          };
-
-          const priceRes = await axios.post(
-            `${API_URL}/order/calculate-price`,
-            payload,
-            {
+          const [addressRes, userRes] = await Promise.all([
+            axios.get(`${API_URL}/user/addresses/default`, {
               headers: { Authorization: `Bearer ${token}` },
+            }),
+            axios.get(`${API_URL}/user/me`, {
+              headers: { Authorization: `Bearer ${token}` },
+            }),
+          ]);
+
+          if (userRes.data) {
+            setUserPrefill({
+              name: userRes.data.name || "Customer",
+              contact: userRes.data.phone || "",
+            });
+          }
+
+          const activeAddress: ActiveAddress | null = addressRes.data;
+
+          if (activeAddress && activeAddress.id) {
+            setAddressId(activeAddress.id);
+            setActiveAddressText(
+              `${activeAddress.label ? `${activeAddress.label}: ` : ""}${activeAddress.street}, ${activeAddress.city}, ${activeAddress.state} - ${activeAddress.zipCode}`
+            );
+
+            if (cartItems.length > 0) {
+              const formattedItems = cartItems.map((item) => ({
+                menuItemId: item.id,
+                quantity: Number(item.quantity),
+                ...(item.instructions
+                  ? { instructions: item.instructions }
+                  : {}),
+              }));
+
+              const payload = {
+                restaurantId: cartItems[0].restaurantId,
+                addressId: activeAddress.id,
+                items: formattedItems,
+              };
+
+              const priceRes = await axios.post(
+                `${API_URL}/order/calculate-price`,
+                payload,
+                {
+                  headers: { Authorization: `Bearer ${token}` },
+                }
+              );
+
+              setBreakdown(priceRes.data.breakdown);
             }
-          );
-
-          setBreakdown(priceRes.data.breakdown);
+          } else {
+            setAddressId(null);
+            setActiveAddressText("");
+          }
+        } catch (error: any) {
+          console.error("Could not fetch active address or price:", error);
+          if (error?.response?.status === 401) {
+            await SecureStore.deleteItemAsync("auth_token");
+            setPriceError("Your session has expired. Please log in again.");
+          } else {
+            setPriceError(
+              error?.response?.data?.message ||
+                "Failed to calculate delivery pricing for this address."
+            );
+          }
+        } finally {
+          setLoadingAddress(false);
         }
-      } catch (error) {
-        console.error("Could not fetch active address:", error);
-      } finally {
-        setLoadingAddress(false);
-      }
-    };
+      };
 
-    fetchSavedAddress();
-  }, []);
+      fetchSavedAddressAndPrice();
+    }, [API_URL, cartItems])
+  );
+
+  const verifyOnlinePayment = async (
+    token: string,
+    payload: {
+      razorpay_order_id: string;
+      razorpay_payment_id: string;
+      razorpay_signature: string;
+      database_order_id: string;
+    }
+  ) => {
+    try {
+      const verificationResponse = await axios.post(
+        `${API_URL}/order/verify-payment`,
+        payload,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+
+      if (verificationResponse.data?.success) {
+        clearCart();
+        router.replace("/(customer)/success");
+      } else {
+        Alert.alert(
+          "Verification Issue",
+          verificationResponse.data?.message ||
+            "Payment could not be confirmed. Please retry verification.",
+          [
+            {
+              text: "Retry",
+              onPress: () => verifyOnlinePayment(token, payload),
+            },
+            { text: "Cancel", style: "cancel" },
+          ]
+        );
+      }
+    } catch (verifyErr: any) {
+      console.error(
+        "Verification Error:",
+        verifyErr?.response?.data || verifyErr
+      );
+      Alert.alert(
+        "Payment Verification Error",
+        "Your payment may have been captured, but verification failed due to a network or server issue.",
+        [
+          {
+            text: "Retry Verification",
+            onPress: () => verifyOnlinePayment(token, payload),
+          },
+          { text: "Close", style: "cancel" },
+        ]
+      );
+    } finally {
+      setIsProcessing(false);
+    }
+  };
 
   const handlePayAndConfirm = async () => {
-    // 1. Safety Checks
     if (cartItems.length === 0) {
       Alert.alert(
         "Empty Cart",
@@ -104,8 +209,8 @@ export default function CheckoutScreen() {
       return;
     }
 
-    if (method === "cash") {
-      Alert.alert("COD Selected", "Process order with Cash on Delivery?");
+    if (priceError) {
+      Alert.alert("Delivery Unavailable", priceError);
       return;
     }
 
@@ -113,42 +218,54 @@ export default function CheckoutScreen() {
 
     try {
       const token = await SecureStore.getItemAsync("auth_token");
+      if (!token) {
+        Alert.alert("Session Expired", "Please log in again.");
+        router.replace("/(auth)/login");
+        setIsProcessing(false);
+        return;
+      }
 
-      // Wrapping quantity in Number() ensures Zod's validation rules clear smoothly
       const formattedItems = cartItems.map((item) => ({
         menuItemId: item.id,
         quantity: Number(item.quantity),
+        ...(item.instructions ? { instructions: item.instructions } : {}),
       }));
 
-      // Construct valid payload object definitions
+      const paymentMethod = method === "cash" ? "COD" : "ONLINE";
+
       const orderPayload = {
         restaurantId: cartItems[0].restaurantId,
-        addressId: addressId,
+        addressId,
+        paymentMethod,
         items: formattedItems,
       };
 
-      // Hit your place-order backend track controller
       const orderResponse = await axios.post(
         `${API_URL}/order/place-order`,
         orderPayload,
         { headers: { Authorization: `Bearer ${token}` } }
       );
 
+      if (paymentMethod === "COD") {
+        clearCart();
+        setIsProcessing(false);
+        router.replace("/(customer)/success");
+        return;
+      }
+
       const { order, paymentDetails } = orderResponse.data;
 
-      // Configure Razorpay parameters
       const checkoutOptions: any = {
         key: process.env.EXPO_PUBLIC_RAZORPAY_KEY_ID!,
         amount: paymentDetails.amount,
         currency: paymentDetails.currency,
         order_id: paymentDetails.razorpayOrderId,
-        name: "Asu bhai Delivery",
-        description: `Order Payment`,
+        name: "MistBlew Delivery",
+        description: "Order Payment",
         theme: { color: "#FF863B" },
         prefill: {
-          name: "Customer Name",
-          email: "customer@example.com",
-          contact: "9999999999",
+          name: userPrefill.name,
+          contact: userPrefill.contact,
         },
       };
 
@@ -156,52 +273,26 @@ export default function CheckoutScreen() {
         checkoutOptions.method = "upi";
       }
 
-      // Fire up the native integration handler
       openCheckout(checkoutOptions, {
         onSuccess: async (data) => {
+          await verifyOnlinePayment(token, {
+            razorpay_order_id: data.razorpay_order_id,
+            razorpay_payment_id: data.razorpay_payment_id,
+            razorpay_signature: data.razorpay_signature,
+            database_order_id: order.id,
+          });
+        },
+        onFailure: async (error: any) => {
+          setIsProcessing(false);
           try {
-            const verificationResponse = await axios.post(
-              `${API_URL}/order/verify-payment`,
-              {
-                razorpay_order_id: data.razorpay_order_id,
-                razorpay_payment_id: data.razorpay_payment_id,
-                razorpay_signature: data.razorpay_signature,
-                database_order_id: order.id,
-              },
+            await axios.post(
+              `${API_URL}/order/${order.id}/payment-failed`,
+              {},
               { headers: { Authorization: `Bearer ${token}` } }
             );
-
-            if (verificationResponse.data.success) {
-              // 🚀 FIXED: Dynamic, multi-account isolation tracking sequence logic
-              // Binds the active order string directly to the active customer row ID row parameters!
-              if (order?.userId) {
-                await SecureStore.setItemAsync(
-                  `active_order_id_${order.userId}`,
-                  order.id
-                );
-              } else {
-                // Fallback option in case userId isn't exposed directly on the root order object layout
-                await SecureStore.setItemAsync("active_order_id", order.id);
-              }
-
-              clearCart();
-              router.replace("/(customer)/success");
-            }
-          } catch (verifyErr: any) {
-            console.error(
-              "Verification Error:",
-              verifyErr?.response?.data || verifyErr
-            );
-            Alert.alert(
-              "Payment Error",
-              "Security signature validation failed."
-            );
-          } finally {
-            setIsProcessing(false);
+          } catch {
+            // Non-blocking cleanup
           }
-        },
-        onFailure: (error: any) => {
-          setIsProcessing(false);
           const errorMessage =
             error?.description ||
             error?.message ||
@@ -211,17 +302,11 @@ export default function CheckoutScreen() {
       });
     } catch (err: any) {
       if (err.response && err.response.data) {
-        console.error(
-          "BACKEND REJECTION DETAILS:",
-          JSON.stringify(err.response.data, null, 2)
-        );
-
         let errorMsg =
           err.response.data.message || "Invalid data sent to server";
         if (err.response.data.errors && err.response.data.errors.length > 0) {
           errorMsg = err.response.data.errors[0].message;
         }
-
         Alert.alert("Validation Error", errorMsg);
       } else {
         console.error("Payment initialization failure:", err);
@@ -232,8 +317,8 @@ export default function CheckoutScreen() {
   };
 
   return (
-    <View className="flex-1 bg-bg">
-      <View className="px-6 pt-6 flex-row items-center justify-between">
+    <SafeAreaView style={{ flex: 1 }} className="flex-1 bg-bg" edges={["top"]}>
+      <View className="px-6 pt-4 flex-row items-center justify-between">
         <BackButton />
         <Text className="text-base font-bold text-primary">
           Payment Methods
@@ -242,6 +327,29 @@ export default function CheckoutScreen() {
       </View>
 
       <ScrollView className="px-6 pt-6" showsVerticalScrollIndicator={false}>
+        <View className="rounded-[32px] bg-white p-5 shadow-sm border border-gray-100 mb-6">
+          <View className="flex-row items-center justify-between mb-2">
+            <Text className="text-base font-semibold text-text">
+              Delivering to
+            </Text>
+            <TouchableOpacity
+              onPress={() =>
+                router.push({
+                  pathname: "/(customer)/addresses",
+                  params: { selectable: "true" },
+                })
+              }
+            >
+              <Text className="text-sm font-bold text-primary">Change</Text>
+            </TouchableOpacity>
+          </View>
+          <Text className="text-sm text-text-muted leading-5">
+            {loadingAddress
+              ? "Loading delivery address..."
+              : activeAddressText || "No delivery address selected"}
+          </Text>
+        </View>
+
         <View className="rounded-[32px] bg-white p-5 shadow-sm border border-gray-100">
           <Text className="text-base font-semibold text-text mb-4">
             Select payment method
@@ -309,7 +417,7 @@ export default function CheckoutScreen() {
               ? "Clicking Pay will launch an instant drawer showing installed UPI utility apps on this phone."
               : method === "card"
               ? "Pay securely using credit card networks, debit accounts, or saved international token systems."
-              : "Pay directly using hard currency notes when your delivery agent drops off the carrier items."}
+              : "Pay directly with cash when your delivery agent drops off your order."}
           </Text>
         </View>
 
@@ -321,26 +429,45 @@ export default function CheckoutScreen() {
             </Text>
           </View>
         )}
+
+        {priceError && !loadingAddress && (
+          <View className="mt-6 bg-red-50 border border-red-200 p-4 rounded-2xl flex-row items-center gap-3">
+            <Ionicons name="warning-outline" size={20} color="#EF4444" />
+            <Text className="text-red-600 font-medium flex-1 text-sm">
+              {priceError}
+            </Text>
+          </View>
+        )}
       </ScrollView>
 
-      <View className="border-t border-gray-100 bg-white px-6 pt-5 pb-14">
+      <View className="border-t border-gray-100 bg-white px-6 pt-5 pb-10">
         <View className="mb-4 space-y-2">
           <View className="flex-row items-center justify-between">
             <Text className="text-sm text-text-muted">Subtotal</Text>
-            <Text className="text-sm text-text">₹{breakdown.subTotal}</Text>
+            <Text className="text-sm text-text">
+              ₹{breakdown.subTotal.toFixed(2)}
+            </Text>
           </View>
           <View className="flex-row items-center justify-between">
             <Text className="text-sm text-text-muted">Delivery Fee</Text>
-            <Text className="text-sm text-text">₹{breakdown.deliveryFee}</Text>
+            <Text className="text-sm text-text">
+              ₹{breakdown.deliveryFee.toFixed(2)}
+            </Text>
           </View>
           <View className="flex-row items-center justify-between">
             <Text className="text-sm text-text-muted">Tax</Text>
-            <Text className="text-sm text-text">₹{breakdown.taxAmount}</Text>
+            <Text className="text-sm text-text">
+              ₹{breakdown.taxAmount.toFixed(2)}
+            </Text>
           </View>
           <View className="h-px bg-gray-200 my-2" />
           <View className="flex-row items-center justify-between">
-            <Text className="text-sm font-semibold text-text-muted">Total Bill Amount</Text>
-            <Text className="text-2xl font-bold text-text">₹{breakdown.totalAmount}</Text>
+            <Text className="text-sm font-semibold text-text-muted">
+              Total Bill Amount
+            </Text>
+            <Text className="text-2xl font-bold text-text">
+              ₹{breakdown.totalAmount.toFixed(2)}
+            </Text>
           </View>
         </View>
         <PrimaryButton
@@ -348,15 +475,19 @@ export default function CheckoutScreen() {
             loadingAddress
               ? "Loading..."
               : isProcessing
-              ? "Connecting Gateway..."
+              ? "Processing..."
+              : method === "cash"
+              ? "Place COD Order"
               : "Pay & confirm"
           }
           onPress={handlePayAndConfirm}
-          disabled={isProcessing || loadingAddress}
+          disabled={
+            isProcessing || loadingAddress || !addressId || Boolean(priceError)
+          }
         />
       </View>
 
       {RazorpayUI}
-    </View>
+    </SafeAreaView>
   );
 }

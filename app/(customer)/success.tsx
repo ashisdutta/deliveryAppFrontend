@@ -1,18 +1,32 @@
-import { useRouter } from "expo-router";
-import React from "react";
-import { Text, View } from "react-native";
+import { useFocusEffect, useRouter } from "expo-router";
+import React, { useCallback } from "react";
+import { BackHandler, Text, TouchableOpacity, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import PrimaryButton from "../../src/components/PrimaryButton";
 
 export default function SuccessScreen() {
   const router = useRouter();
 
+  const goToMenu = useCallback(() => {
+    router.replace("/(customer)/menu");
+  }, [router]);
+
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+        goToMenu();
+        return true;
+      });
+      return () => sub.remove();
+    }, [goToMenu])
+  );
+
   return (
-    <SafeAreaView className="flex-1 bg-[#fff8f1] px-6">
-      <View className="flex-1 items-center justify-center">
+    <SafeAreaView style={{ flex: 1 }} className="flex-1 bg-[#fff8f1] px-6">
+      <View style={{ flex: 1 }} className="flex-1 items-center justify-center">
         <View className="w-full">
           <View className="items-center">
-            <View className="items-center justify-center rounded-full bg-orange-100 w-52 h-52 shadow-md mt-50">
+            <View className="items-center justify-center rounded-full bg-orange-100 w-52 h-52 shadow-md">
               <View className="items-center justify-center rounded-[28px] bg-white w-36 h-36 shadow-sm">
                 <Text className="text-7xl">💰</Text>
               </View>
@@ -26,11 +40,24 @@ export default function SuccessScreen() {
             </Text>
           </View>
 
-          <View className="mt-130 mx-10">
+          <View className="mt-12 mx-6">
             <PrimaryButton
               title="Track order"
-              onPress={() => router.push("/(customer)/orders")}
+              onPress={() =>
+                router.replace({
+                  pathname: "/(customer)/orders",
+                  params: { fromCheckout: "true" },
+                })
+              }
             />
+            <TouchableOpacity
+              onPress={goToMenu}
+              className="mt-4 h-14 rounded-3xl items-center justify-center bg-white border border-gray-200"
+            >
+              <Text className="text-base font-bold text-text">
+                Back to Menu
+              </Text>
+            </TouchableOpacity>
           </View>
         </View>
       </View>

@@ -1,83 +1,154 @@
 import { Ionicons } from "@expo/vector-icons";
-import { useRouter } from "expo-router";
+import axios from "axios";
+import { useFocusEffect, useRouter } from "expo-router";
 import * as SecureStore from "expo-secure-store";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { StyleSheet, Text, TouchableOpacity, View } from "react-native";
-// 🚀 Optional: If you use jwt-decode library, import it here. 
-// Otherwise we can easily parse it natively using simple JS split methods:
-const parseUserIdFromToken = (token: string) => {
-  try {
-    const base64Url = token.split(".")[1];
-    const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
-    const jsonPayload = decodeURIComponent(
-      atob(base64)
-        .split("")
-        .map((c) => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2))
-        .join("")
-    );
-    return JSON.parse(jsonPayload).userId; // Extracts the exact ID signed by your backend Express route
-  } catch (e) {
-    return null;
-  }
-};
 
-export default function ActiveOrderBar() {
+const baseUrl = process.env.EXPO_PUBLIC_API_URL;
+
+interface ActiveOrderBarProps {
+  bottomOffset?: number;
+}
+
+export default function ActiveOrderBar({
+  bottomOffset = 24,
+}: ActiveOrderBarProps) {
   const router = useRouter();
-  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
+  const [orderStatus, setOrderStatus] = useState<string | null>(null);
+  const [activeCount, setActiveCount] = useState<number>(0);
 
-  useEffect(() => {
-    const checkOngoingOrder = async () => {
-      try {
-        const token = await SecureStore.getItemAsync("auth_token");
-        if (!token) {
-          setActiveOrderId(null);
-          return;
+  useFocusEffect(
+    useCallback(() => {
+      let cancelled = false;
+      let interval: ReturnType<typeof setInterval> | null = null;
+
+      const clearOrder = () => {
+        if (!cancelled) {
+          setOrderStatus(null);
+          setActiveCount(0);
         }
+      };
 
-        const userId = parseUserIdFromToken(token);
-        if (!userId) {
-          setActiveOrderId(null);
-          return;
+      const fetchActiveOrdersFromDatabase = async () => {
+        try {
+          const token = await SecureStore.getItemAsync("auth_token");
+          if (!token || !baseUrl) {
+            clearOrder();
+            return;
+          }
+
+          const response = await axios.get(
+            `${baseUrl}/order/customer-order?type=ongoing&limit=10`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+
+          const ongoingOrders = response.data?.orders || [];
+
+          if (ongoingOrders.length === 0) {
+            clearOrder();
+            return;
+          }
+
+          const firstOrder = ongoingOrders[ongoingOrders.length - 1];
+          if (!cancelled) {
+            setOrderStatus(firstOrder.rawStatus);
+            setActiveCount(ongoingOrders.length);
+          }
+        } catch (err: any) {
+          if (err?.response?.status === 401) {
+            clearOrder();
+            if (interval) {
+              clearInterval(interval);
+              interval = null;
+            }
+          } else {
+            console.warn("Error fetching live orders:", err?.message || err);
+          }
         }
+      };
 
-        // 🚀 FIXED: Reads the user-specific storage key string!
-        const savedId = await SecureStore.getItemAsync(`active_order_id_${userId}`);
-        setActiveOrderId(savedId);
-      } catch (err) {
-        console.error("Error reading active order ID from SecureStore:", err);
-      }
-    };
+      fetchActiveOrdersFromDatabase();
+      interval = setInterval(fetchActiveOrdersFromDatabase, 5000);
 
-    checkOngoingOrder();
-    
-    const interval = setInterval(checkOngoingOrder, 5000);
-    return () => clearInterval(interval);
-  }, []);
+      return () => {
+        cancelled = true;
+        if (interval) clearInterval(interval);
+      };
+    }, [])
+  );
 
-  if (!activeOrderId) return null;
+  if (!orderStatus) return null;
+
+  let statusMessage = "Loading order...";
+  let subMessage = "Tap here to track your live order";
+  let iconName: any = "fast-food";
+
+  switch (orderStatus) {
+    case "PENDING":
+      statusMessage = "Waiting for restaurant to accept...";
+      iconName = "time-outline";
+      break;
+    case "ACCEPTED":
+      statusMessage = "Your order has been Accepted!";
+      iconName = "checkmark-circle-outline";
+      break;
+    case "PREPARING":
+      statusMessage = "Your food is being prepared!";
+      iconName = "restaurant-outline";
+      break;
+    case "OUT_FOR_DELIVERY":
+      statusMessage = "Your food is on the way!";
+      subMessage = "Driver is heading to your location";
+      iconName = "bicycle-outline";
+      break;
+  }
+
+  if (activeCount > 1) {
+    subMessage = `You have ${activeCount} active orders. Tap to view.`;
+  }
 
   return (
-    <View style={styles.container} className="absolute bottom-6 left-6 right-6 z-50">
+    <View
+      style={[styles.container, { bottom: bottomOffset }]}
+      className="absolute left-6 right-6 z-50"
+    >
       <TouchableOpacity
-        onPress={() => router.push("/(customer)/orders")} 
+        onPress={() => router.push("/(customer)/orders")}
         activeOpacity={0.9}
         className="flex-row items-center justify-between rounded-2xl px-5 py-4 shadow-xl"
-        style={{ backgroundColor: "#FF863B" }} 
+        style={{ backgroundColor: "#FF863B" }}
       >
-        <View className="flex-row items-center gap-3" style={{ flexDirection: "row", alignItems: "center" }}>
-          <View className="bg-white/20 p-2 rounded-xl" style={{ backgroundColor: "rgba(255,255,255,0.2)", borderRadius: 12, padding: 8 }}>
-            <Ionicons name="fast-food" size={22} color="white" />
+        <View
+          className="flex-row items-center gap-3"
+          style={{ flexDirection: "row", alignItems: "center" }}
+        >
+          <View
+            className="bg-white/20 p-2 rounded-xl"
+            style={{
+              backgroundColor: "rgba(255,255,255,0.2)",
+              borderRadius: 12,
+              padding: 8,
+            }}
+          >
+            <Ionicons name={iconName} size={22} color="white" />
           </View>
           <View style={{ marginLeft: 8 }}>
-            <Text className="text-white font-bold text-sm" style={{ color: "white", fontWeight: "bold", fontSize: 14 }}>
-              Your food is being prepared!
+            <Text
+              className="text-white font-bold text-sm"
+              style={{ color: "white", fontWeight: "bold", fontSize: 14 }}
+            >
+              {statusMessage}
             </Text>
-            <Text className="text-orange-100 text-xs mt-0.5" style={{ color: "#FFE4D6", fontSize: 12, marginTop: 2 }}>
-              Tap here to track your live order
+            <Text
+              className="text-orange-100 text-xs mt-0.5"
+              style={{ color: "#FFE4D6", fontSize: 12, marginTop: 2 }}
+            >
+              {subMessage}
             </Text>
           </View>
         </View>
-        
+
         <Ionicons name="arrow-forward-circle" size={26} color="white" />
       </TouchableOpacity>
     </View>
@@ -90,6 +161,6 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 10 },
     shadowOpacity: 0.3,
     shadowRadius: 20,
-    elevation: 8, 
+    elevation: 8,
   },
 });
